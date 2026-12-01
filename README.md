@@ -10,7 +10,9 @@
 ## 特性
 
 - **面板在右侧栏** —— 原生标签页，不是浮层。从侧边栏图标行那个 GeoGebra 图标点开
-- **AI 直接操作真画板** —— 作图、改图、读状态、切视角、导出，7 个工具
+- **AI 直接操作真画板** —— 作图、改图、读状态、核验、截图、切视角、导出，10 个工具
+- **模型看得见图** —— `geogebra_screenshot` 把画板截图作为原生图片回传，执行成功 ≠ 视觉验收通过
+- **条件级核验** —— `geogebra_verify` 三态判定（passed/failed/unverified），期望值先算后写，套套逻辑直接拒判
 - **一次把整张图画完** —— 先读懂题目、把条件翻译成几何关系，整批指令一次提交，出错只重发那几条
 - **分得清谁改的** —— 你拖动了一个点，它知道，且只报告你的改动
 - **指令发出去之前先校验** —— 内置官方 549 条指令表；拼错的名字当场拦住并给出最接近的那个
@@ -84,12 +86,15 @@ DSH_PREFER_BUNDLED_PNPM=1 pnpm add "file:/path/to/geogebra-dsh" "dsh-connect-wor
 
 | 工具 | 作用 |
 | --- | --- |
+| `geogebra_open` | 打开并就绪画板：等 applet 真正挂载后才返回 `opened:true, ready:true` |
 | `geogebra_do` | 执行 GeoGebra 命令，作图或改图（**最常用的一个**） |
 | `geogebra_state` | 读当前作图内容：每个对象的定义与当前值，附带诊断 |
+| `geogebra_verify` | 核验画出的图是否满足条件：表达式求值对比，三态结果 |
+| `geogebra_screenshot` | 截取画板一帧回传给模型，看图判断视觉效果 |
 | `geogebra_changes` | 读**你手动**做的改动（拖动、输入命令、增删对象） |
 | `geogebra_view` | 切换视角：2D / 3D / 函数 / 几何 / 表格 / CAS / 概率 |
 | `geogebra_export` | 导出成 `.ggb`（双击即开）或 XML，写到磁盘 |
-| `geogebra_check` | 离线校验指令名，对照 549 条官方指令表 |
+| `geogebra_check` | 离线校验指令名，对照 549 条官方指令表（脚本类指令一并拦截） |
 | `geogebra_params` | 查 GeoGebra App 参数与视角语法（官方取值表） |
 
 ## 面板上的按钮
@@ -106,6 +111,13 @@ DSH_PREFER_BUNDLED_PNPM=1 pnpm add "file:/path/to/geogebra-dsh" "dsh-connect-wor
   config:
     geogebraDir: /path/to/another/GeoGebra
 ```
+
+命令通道两种（`transport`，默认 `poll`）：
+
+- `poll` —— 浏览器 1.2s 轮询宿主桥，兼容一切环境；
+- `remote` —— Harness 原生 Typert Remote 双向流：命令推送到达（无轮询延迟）、
+  真取消/超时语义、按会话隔离。切换就在 profile 配置里把 `transport` 设为
+  `remote`；回退删掉该行即可（两通道共存，浏览器始终保留轮询做持久化与改动镜像）。
 
 ## 关于内嵌的 GeoGebra
 

@@ -241,6 +241,7 @@ function embedPage() {
 <div id="applet"></div>
 <div id="status">Loading GeoGebra…</div>
 <script>window.__SIDE_JUMP_GGB__ = ${config};</script>
+<script>window.__GGB_BOOT_ID = (Date.now().toString(36) + Math.random().toString(36).slice(2, 8));</script>
 <script>
 (function () {
   var cfg = window.__SIDE_JUMP_GGB__;
@@ -328,6 +329,10 @@ function embedPage() {
  */
 function createBridge() {
   let seq = 0
+  // Identity of this host process. Rides every poll response; a page that sees
+  // it change (host restarted, new code) reloads itself instead of continuing
+  // as a zombie poller against a bridge whose state it never saw.
+  const bootId = `${process.pid}-${Date.now()}`
   const waiting = new Map()
   let queue = []
   let lastPollAt = 0
@@ -452,10 +457,12 @@ function createBridge() {
     }
     // Addressing rides WITH the batch (see targetSession): the receiving page
     // routes it — target frame first, on-screen open only when it matches.
-    // Handing out every queued batch keeps the poll protocol simple.
+    // Handing out every queued batch keeps the poll protocol simple. The boot
+    // id lets stale pages (pre-restart) reload themselves instead of turning
+    // into zombie pollers against a bridge whose state they never saw.
     const commands = queue
     queue = []
-    return { commands }
+    return { commands, boot: bootId }
   }
 
   /** Take one batch's outcome, plus the construction it left behind. */
@@ -561,6 +568,19 @@ function createBridge() {
     getSession: () => lastSession,
     getOnScreen: () => lastOnScreen,
     getLastTarget: () => lastTarget,
+    /**
+     * Refresh the browser mirror from a remote-path report.
+     *
+     * The poll path mirrors through `report`; the Typert path returns values
+     * straight to the tool, so without this the read-only tools (and the
+     * verify preflight's known-object set) would read a stale mirror — the
+     * anti-tautology guard would silently go blind in remote mode.
+     */
+    noteMirror: (nextObjects, session, onScreen) => {
+      if (Array.isArray(nextObjects)) objects = nextObjects
+      if (typeof session === 'string' && session !== '') lastSession = session
+      if (onScreen !== undefined) lastOnScreen = onScreen
+    },
     getPaneSessions: () => [...paneSessions],
     /**
      * Whether this Session has a GeoGebra pane open right now.
@@ -900,11 +920,22 @@ async function driveBrowser(bridge, routing, exec, toolName, extra = {}) {
     && targetSession !== undefined) {
     try {
       if (toolName === 'geogebra_open') {
-        const opened = await routing.opener.open(targetSession)
-        return { ok: true, open: { opened: true, ready: opened.ready ?? true }, objects: [] }
+        try {
+          const opened = await routing.opener.open(targetSession)
+          return { ok: true, open: { opened: true, ready: opened.ready ?? true }, objects: [] }
+        } catch {
+          // No connectUi client yet (the v1 client mounts only the canvas
+          // channel): fall back to the poll bridge, whose open path waits for
+          // the board and refuses when the screen shows another session.
+          return bridge.enqueue([], { open: {} }, targetSession)
+        }
       }
       const result = await routing.broker.run(targetSession, toolName, extra)
-      return { ok: true, ...(result && typeof result === 'object' ? result : {}) }
+      const value = { ok: true, ...(result && typeof result === 'object' ? result : {}) }
+      if (result && typeof result === 'object') {
+        bridge.noteMirror(result.objects, result.session, result.onScreen)
+      }
+      return value
     } catch (error) {
       return { ok: false, error: String(error?.message ?? error), results: [], objects: (bridge.getObjects() ?? []) }
     }

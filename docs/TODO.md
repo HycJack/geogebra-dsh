@@ -42,9 +42,16 @@
 
 - [ ] **Typert Remote 迁移工作包**（进行中，见 design.md §3.6）：
   - [x] 2026-12-01：宿主侧移植完成——`src/host/native-protocol.js`（帧编解码+描述符）、`native-broker.js`（每会话租约/串行队列/fail-closed）、`canvas-opener.js`（open_canvas 语义+多窗口归属）、`native-remote.js`（TypertRemoteService + 双通道流桥，typert 基类惰性动态导入保测试可跑）；工具路由 `driveBrowser()` 按 `config.transport`（默认 `poll`）分流；`geogebra_do/state/verify/screenshot/view/export/open` 十个工具全部接通；Apache-2.0 署名 NOTICE.md；回归 70/70。
-  - [ ] 客户端实验：刷新页面后读 diag.log 的 `remote-probe` 事件——确认浏览器端 `ctx.remote.$mount` 可用性；可用则保持无构建，不可用则给客户端加 esbuild。
-  - [ ] 客户端集成：挂载 REMOTE_CONTRIBUTION、connectUi 常驻 + connect 随画板挂载、execute 分发到现有 runner、分块回包。
-  - [ ] 试运行：cordis.patch.yml 里 `config.transport: 'remote'` 灰度，跑稳后默认反转，删轮询。
+  - [x] 客户端集成（2026-12-01）：客户端 inject 加 `remote`；`ctx.remote.$mount(REMOTE_CONTRIBUTION)` 挂载客户端面；`ctx.inject(['remote','remote.geogebraCanvas'])` 取命名空间客户端；每个挂载画板的会话建立 `connect` 流（hello/ready、execute 分发到现有 runner、分块回包 + ack、cancel/close 语义）；协议编解码子集内联进 client.js（页面 require 不到宿主文件）；`native.bridge.getRunners()` 复用 poll 路径的全部 runner；挂载全程防御式（无 remote 服务的页面降级 poll-only）。
+  - [x] 灰度开关：profile cordis.patch.yml `geogebra-dsh.config.transport: remote`（回退 = 删该块）；宿主 geogebra_open 在 remote 模式下 opener 失败自动回落 poll open。
+  - [x] 真机验收（remote 模式）：diag 出现 `remote-mounted`/`remote-scope`/`native-connect`；geogebra_do/verify/open 全链路走 Remote 通道；跑稳后删 poll 桥。
+- [x] **全量代码审核（2026-12-01，v0.2.0）**：
+  - 修复：verify 临时对象改碰撞安全标签 + 仅创建成功才删除（防误删用户同名对象）；
+  - 修复：resolveTargetApplet 先判后开（目标≠屏幕时不再先开错画板再拒绝）；
+  - 修复：remote 模式镜像失联——driveBrowser 经 bridge.noteMirror 回写 objects/session/onScreen（否则套套逻辑预检与路由诊断在 remote 下失效）；
+  - 移除：dock 画板整套休眠机构（~320 行，git 历史可复活）；面板入口行为不变（reveal）；
+  - 一致性：README 工具表 7→10、transport 配置文档、版本 0.1.0→0.2.0；
+  - 回归 73/73，零残留引用。
 - [ ] 场景读回增强：`geogebra_state` 补主视口范围、对象可见性；依赖只报可确认的命名输入，解析不出标 unresolved。（design §3.4）
 - [ ] persist 日志轮转：宿主持久化落盘（当前仅内存，重启丢），上限与淘汰策略对齐 constructions。
 - [ ] dock 画板复活评估：若恢复，必须先解决 shell.overlay 槽不传 sessionId 的问题（sid:null），否则继续闲置。

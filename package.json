@@ -5,6 +5,9 @@
   "description": "A small DSH panel: a sidebar entry that lists recent conversations and jumps to them",
   "type": "module",
   "main": "./src/host/index.js",
+  "dependencies": {
+    "dsh-connect-workbuddy": "^5.35.1"
+  },
   "exports": {
     ".": { "default": "./src/host/index.js" },
     "./client": { "default": "./lib/client.js" },

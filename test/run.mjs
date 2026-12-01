@@ -85,11 +85,12 @@ ok('App 参数 ≥ 55 条', Object.keys(APP_PARAMETERS).length >= 55, `${Object.
 section('宿主：注册与资源路径')
 
 const h = hostHarness()
-ok('注册了 7 个工具', h.tools.length === 7, h.tools.map((t) => t.name).join(','))
+ok('注册了 10 个工具', h.tools.length === 10, h.tools.map((t) => t.name).join(','))
 ok('每个工具都有 render 与 parameters',
   h.tools.every((t) => typeof t.output?.render === 'function' && t.parameters?.type === 'object'))
-// 改名/搬目录之后最容易断的就是这条：资源必须相对包内解析
-ok('GeoGebra 资源从包内 vendor 解析', (await h.call('info')).value.geogebra.dir.includes('vendor/GeoGebra'),
+// 改名/搬目录之后最容易断的就是这条：资源必须相对包内解析（分隔符按平台归一）
+ok('GeoGebra 资源从包内 vendor 解析',
+  (await h.call('info')).value.geogebra.dir.replace(/\\/gu, '/').includes('vendor/GeoGebra'),
   (await h.call('info')).value.geogebra.dir)
 ok('资源可用', (await h.call('info')).value.geogebra.available === true)
 
@@ -325,6 +326,86 @@ try {
     `s1 又收到 ${ch.applet.log.length - before} 条`)
   ok('转而去为当前会话开正确的 pane', ch.state.openTabCalls > 0, String(ch.state.openTabCalls))
 } finally { ch.restore() }
+
+// ---------------------------------------------------------------------------
+section('原生通道：协议与 broker（Typert 迁移，见 design.md §3.6）')
+
+{
+  const p = await import('../src/host/native-protocol.js')
+  ok('协议常量与 GeoChat 线格式同版', p.NATIVE_PROTOCOL_VERSION === 1 && p.NATIVE_REPLY_CHUNK_BYTES === 45 * 1024)
+  const frames = p.encodeReply('gen-1', { id: 'c1', ok: true, result: { results: [{ command: 'A=(1,2)', ok: true }], objects: [{ name: 'A' }] } })
+  ok('encodeReply 以 result-start 开头并声明分块数',
+    frames[0].type === 'result-start' && frames[0].chunks === frames.length - 2, JSON.stringify(frames[0]))
+  const assembler = new p.ReplyAssembler()
+  let reply = null
+  for (const frame of frames) {
+    const out = assembler.push(frame)
+    if (out) reply = out
+  }
+  ok('分块重组还原完整 reply', reply?.ok === true && reply.result.objects.length === 1, JSON.stringify(reply))
+  let refused = false
+  try { p.parseSessionId('bad\nid') } catch { refused = true }
+  ok('session id 拒绝控制字符', refused)
+  let badChunk = false
+  try {
+    const assembler2 = new p.ReplyAssembler()
+    assembler2.push({ type: 'result-start', generation: 'g', id: 'c', bytes: 10, chunks: 1 })
+    assembler2.push({ type: 'result-chunk', generation: 'g', id: 'c', index: 0, data: '!!!not-base64!!!' })
+  } catch { badChunk = true }
+  ok('非法 base64 分块被拒', badChunk)
+  let unknownDown = false
+  try { p.parseDownlink({ type: 'nonsense', generation: 'g' }) } catch { unknownDown = true }
+  ok('未知 downlink 类型被拒', unknownDown)
+}
+
+{
+  const { NativeBroker } = await import('../src/host/native-broker.js')
+  const broker = new NativeBroker({ timeoutMs: 500 })
+  const lease = broker.attach('s-native')
+  lease.setReady()
+  const pending = broker.run('s-native', 'geogebra_do', { commands: ['A=(1,2)'] })
+  const next = await lease.next()
+  ok('broker 派发 execute 到租约（串行、带 args）',
+    next.value?.type === 'execute' && next.value.toolName === 'geogebra_do' && next.value.args.commands.length === 1,
+    JSON.stringify(next.value))
+  lease.reply({ id: next.value.id, ok: true, result: { results: [{ command: 'A=(1,2)', ok: true }], objects: [{ name: 'A' }] } })
+  const answer = await pending
+  ok('回报后 run 兑现为同一形状', answer.results.length === 1 && answer.objects.length === 1, JSON.stringify(answer))
+  const failed = broker.run('s-native', 'geogebra_verify', { checks: [] }).catch((error) => String(error.message))
+  const next2 = await lease.next()
+  lease.reply({ id: next2.value.id, ok: false, error: 'boom' })
+  ok('错误回报以拒绝兑现', (await failed).includes('boom'))
+  const controller = new AbortController()
+  const pending3 = broker.run('s-native', 'geogebra_do', { commands: ['B=(2,2)'] }, controller.signal)
+  const next3 = await lease.next()
+  controller.abort()
+  const outcome3 = await pending3.catch((error) => String(error.message))
+  ok('派发后取消 → fail closed（状态未知，不自动重试）', outcome3.includes('状态未知'), outcome3)
+  const cancelFrame = await lease.next()
+  ok('取消命令下发到租约', cancelFrame.value?.type === 'cancel' && cancelFrame.value.id === next3.value.id)
+  const secondRun = broker.run('s-native', 'geogebra_state', {}).catch((error) => String(error.message))
+  ok('draining 会话拒绝新命令', (await secondRun).includes('失败') || (await secondRun).includes('未连接') || (await secondRun).includes('未就绪') || (await secondRun).includes('closed'))
+  broker.dispose()
+  const afterDispose = broker.run('s-2', 'geogebra_do', { commands: [] }).catch((error) => String(error.message))
+  ok('dispose 后拒绝一切', (await afterDispose).includes('disposed'))
+}
+
+{
+  const { createBridge } = await import('../src/host/index.js')
+  const bridge = createBridge()
+  const pendingB = bridge.enqueue(['A=(1,2)'], {}, 'session-b')
+  const r1 = bridge.poll({ sessions: ['session-a'], window: 'w1' })
+  ok('寻址信息作为数据随批次派发（路由在客户端做）',
+    r1.commands.length === 1 && r1.commands[0].targetSession === 'session-b', JSON.stringify(r1.commands))
+  let settled = null
+  pendingB.then((value) => { settled = value })
+  bridge.report({ id: r1.commands[0].id, results: [{ command: 'A=(1,2)', ok: true }], objects: [{ name: 'A' }] })
+  await Promise.resolve()
+  ok('兑现值带 targetSession（路由簿记）', settled?.targetSession === 'session-b', JSON.stringify(settled))
+  bridge.enqueue(['B=(2,2)'])
+  const r3 = bridge.poll({ sessions: ['session-a'], window: 'w1' })
+  ok('无寻址批次照常派发（兼容旧行为）', r3.commands.length === 1 && r3.commands[0].targetSession === undefined)
+}
 
 // ---------------------------------------------------------------------------
 console.log(`\n${'─'.repeat(46)}`)

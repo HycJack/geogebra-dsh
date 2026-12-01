@@ -29,20 +29,40 @@
 
 ## 安装
 
-需要 DSH 桌面端。把插件装进 profile：
+需要 DSH 桌面端。**一条命令装齐画板 + WorkBuddy 模型**（本插件依赖
+[dsh-connect-workbuddy](https://www.npmjs.com/package/dsh-connect-workbuddy)，
+安装脚本会把两者一起写进 profile 的依赖与 bundles 清单）：
+
+```bash
+cd /path/to/geogebra-dsh
+node install.mjs                # 默认装进 desktop profile
+node install.mjs --profile web  # 或指定 profile
+```
+
+然后**重启 DSH**（bundle 集合在启动时读取）。
+
+装完之后：
+
+- 点左侧栏 GeoGebra 图标 → 右侧栏打开画板；
+- WorkBuddy 模型：本机登录过 WorkBuddy 桌面端就自动出现在模型选择器；
+  没登录过就到「设置 → WorkBuddy」里扫码或浏览器登录一次，
+  然后选 `workbuddy`（国内版）/ `workbuddy-global`（国际版）的模型。
+
+<details>
+<summary>手动安装（等价于脚本做的事）</summary>
 
 ```bash
 cd ~/.dsh/profiles/desktop
-DSH_PREFER_BUNDLED_PNPM=1 ~/.local/bin/pnpm add "file:/path/to/geogebra-dsh"
+DSH_PREFER_BUNDLED_PNPM=1 pnpm add "file:/path/to/geogebra-dsh" "dsh-connect-workbuddy@^5.35.1"
 ```
 
-再把它加进 `package.json` 的 `dsh.profile.bundles`：
+再把两个名字都加进 `package.json` 的 `dsh.profile.bundles`：
 
 ```json
-"bundles": [ ..., "geogebra-dsh" ]
+"bundles": [ ..., "geogebra-dsh", "dsh-connect-workbuddy" ]
 ```
 
-然后重启 DSH。
+</details>
 
 > **宿主半边改了要重启 DSH，客户端半边改了刷新页面即可。**
 

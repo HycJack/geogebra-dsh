@@ -26,7 +26,7 @@
 // Shipping .js keeps the plugin loadable straight from node_modules, with no build
 // step and no loader configuration.
 
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,12 +35,18 @@ import {
   COMMAND_COUNT,
   COMMAND_DOCS_BASE,
   PERSPECTIVE_SYNTAX,
+  RISKY_COMMANDS,
   STANDARD_PERSPECTIVES,
   VIEW_LETTERS,
   commandDocUrl,
+  extractCommandNames,
+  riskyCommands,
   suggestCommand,
   validateCommands,
 } from './catalog.js'
+import { NativeBroker } from './native-broker.js'
+import { CanvasOpener } from './canvas-opener.js'
+import { registerNativeRemote } from './native-remote.js'
 
 export const name = 'geogebra-dsh'
 // `connection` serves the facts endpoint. `webServer` and `tools` are injected
@@ -99,7 +105,8 @@ const PROMPT_ORDER = 3200
 const PROMPT_TEXT = `## GeoGebra 作图
 
 DSH 右侧栏有一块 GeoGebra 面板（每个会话一块）。你用工具操作它：
-geogebra_state 读当前作图与存档诊断、geogebra_do 执行指令、geogebra_view 切换视角、
+geogebra_state 读当前作图与存档诊断、geogebra_open 确保画板就绪、geogebra_do 执行指令、
+geogebra_verify 核验数学条件、geogebra_screenshot 截图自查、geogebra_view 切换视角、
 geogebra_check 离线校验指令名、geogebra_params 查 App 参数与视角语法、
 geogebra_changes 读用户手动改了什么、geogebra_export 导出 .ggb 文件。
 
@@ -119,7 +126,14 @@ geogebra_changes 读用户手动改了什么、geogebra_export 导出 .ggb 文�
   它们有时返回值是 false，但图形已经改了，工具会标出来，不要因为那个 false 反复重发。
 
 指令名拼错会在执行前被拦下，并给出最接近的写法与官方文档链接，照那个改即可。
-用户自己也会在面板上改图，geogebra_changes 能告诉你他改了什么；改动不必回滚，除非用户要求。`
+用户自己也会在面板上改图，geogebra_changes 能告诉你他改了什么；改动不必回滚，除非用户要求。
+
+**画完要自查，两条路都用。**
+- geogebra_screenshot 截一张画板现状回来看：执行成功 ≠ 视觉验收通过 —— 图形挤在一起、标签重叠、
+  视野不合适，只有看图才知道。大改动、样式调整之后必看；不满意就调视野或改样式再截。
+- geogebra_verify 逐条核验题目条件：把每个已知条件写成表达式（必须引用作图里的对象），
+  expected 从题设**先算后写**、独立推导，不许照抄上一轮观测结果。三态结果 passed / failed / unverified：
+  unverified 不是通过，是证据不足。两条都过了才算画完；都过不了就修图，而不是改期望值凑通过。`
 
 // Only these extensions occur in the GeoGebra build (fonts ship as .js), but the
 // map stays broader so a different build still serves correctly.
@@ -324,6 +338,8 @@ function createBridge() {
   let persist = []
   /** Which Session the browser last acted on — the answer to "which panel got this?". */
   let lastSession = null
+  /** The session a batch was addressed to, when the caller's agent named one. */
+  let lastTarget = null
   /** Which Session the sidebar said was on screen at that moment. Must match. */
   let lastOnScreen = null
   /** Sessions with a live pane, as the browser last reported them. */
@@ -332,12 +348,51 @@ function createBridge() {
   let promptNote = null
   /** Session key -> the last construction the browser reported for it. */
   const constructions = new Map()
+  /** Which live window last claimed each session's board: session -> windowId -> last poll. */
+  const windowClaims = new Map()
 
   const attached = () => lastPollAt !== 0 && Date.now() - lastPollAt < CLIENT_ALIVE_MS
   const touch = () => { lastPollAt = Date.now() }
 
-  /** Queue a batch and resolve when the browser reports it finished. */
-  function enqueue(commands, extra) {
+  /**
+   * Sessions whose board is being polled by two or more live windows right now.
+   *
+   * The queue is process-global: two pages polling one session would each
+   * receive every batch and execute it on their own board — a double draw with
+   * one report. Rather than silently picking a winner, a contested session
+   * refuses work until the person closes the extra window.
+   */
+  function contestedSessions() {
+    const now = Date.now()
+    const contested = []
+    for (const [id, claims] of windowClaims) {
+      let live = 0
+      for (const at of claims.values()) {
+        if (now - at < CLIENT_ALIVE_MS * 2) live += 1
+      }
+      if (live >= 2) contested.push(id)
+    }
+    return contested
+  }
+
+  /**
+   * Queue a batch and resolve when the browser reports it finished.
+   *
+   * `targetSession` addresses the batch: only a window whose poll claims that
+   * session will receive it. Without it the batch rides with whichever window
+   * polls first — two windows running different sessions would each execute
+   * the other's commands on their own board.
+   */
+  function enqueue(commands, extra, targetSession) {
+    const contested = contestedSessions()
+    if (contested.length > 0) {
+      return Promise.resolve({
+        ok: false,
+        error: `检测到多个窗口同时打开着这些会话的画板：${contested.join(', ')}。同一批命令会在两个画板各执行一次，已拒绝执行 —— 请关闭多余的窗口后重试。`,
+        results: [],
+        objects,
+      })
+    }
     const id = `c${++seq}`
     return new Promise((resolve) => {
       const settle = (value) => {
@@ -348,17 +403,20 @@ function createBridge() {
         resolve(value)
       }
       const timer = setTimeout(() => {
+        const missing = targetSession !== undefined && !paneSessions.has(targetSession)
         settle({
           ok: false,
           error: attached()
-          ? '浏览器没有在超时前回报结果（GeoGebra 可能仍在加载，或该 pane 已被关闭）'
+          ? missing
+            ? `目标会话（${String(targetSession).slice(0, 13)}…）的画板没有打开 —— 请在该会话里打开 GeoGebra 面板后重试`
+            : '浏览器没有在超时前回报结果（GeoGebra 可能仍在加载，或该 pane 已被关闭）'
           : '没有连上浏览器：GeoGebra pane 从未打开过',
           results: [],
           objects,
         })
       }, COMMAND_TIMEOUT_MS)
-      waiting.set(id, { timer, settle })
-      queue.push({ id, commands, ...extra === undefined ? {} : extra })
+      waiting.set(id, { timer, settle, targetSession })
+      queue.push({ id, commands, targetSession, ...extra === undefined ? {} : extra })
     })
   }
 
@@ -371,6 +429,30 @@ function createBridge() {
     if (Array.isArray(payload?.sessions)) {
       paneSessions = new Set(payload.sessions.filter((id) => typeof id === 'string' && id !== ''))
     }
+    // Record which window claims which session, and prune stale claims. Two
+    // live claimants on one session is the double-execution hazard; see
+    // contestedSessions and the guard in enqueue.
+    if (typeof payload?.window === 'string' && payload.window !== '' && Array.isArray(payload?.sessions)) {
+      const at = Date.now()
+      for (const id of payload.sessions) {
+        if (typeof id !== 'string' || id === '') continue
+        let claims = windowClaims.get(id)
+        if (claims === undefined) {
+          claims = new Map()
+          windowClaims.set(id, claims)
+        }
+        claims.set(payload.window, at)
+      }
+      for (const [id, claims] of windowClaims) {
+        for (const [windowId, seen] of claims) {
+          if (at - seen >= CLIENT_ALIVE_MS * 2) claims.delete(windowId)
+        }
+        if (claims.size === 0) windowClaims.delete(id)
+      }
+    }
+    // Addressing rides WITH the batch (see targetSession): the receiving page
+    // routes it — target frame first, on-screen open only when it matches.
+    // Handing out every queued batch keeps the poll protocol simple.
     const commands = queue
     queue = []
     return { commands }
@@ -387,13 +469,18 @@ function createBridge() {
     if (id !== undefined) {
       const entry = waiting.get(id)
       if (entry !== undefined) {
+        if (entry.targetSession !== undefined) lastTarget = entry.targetSession
         entry.settle({
           ok: payload?.error === undefined || payload.error === null,
           error: payload?.error ?? undefined,
           results: Array.isArray(payload?.results) ? payload.results : [],
           objects,
+          ...entry.targetSession === undefined ? {} : { targetSession: entry.targetSession },
           ...payload?.view === undefined ? {} : { view: payload.view },
           ...payload?.export === undefined ? {} : { export: payload.export },
+          ...payload?.capture === undefined ? {} : { capture: payload.capture },
+          ...payload?.verify === undefined ? {} : { verify: payload.verify },
+          ...payload?.open === undefined ? {} : { open: payload.open },
         })
       }
     }
@@ -461,6 +548,7 @@ function createBridge() {
 
   return {
     enqueue,
+    contestedSessions,
     poll,
     report,
     noteChanges,
@@ -472,6 +560,7 @@ function createBridge() {
     getPersist: () => persist,
     getSession: () => lastSession,
     getOnScreen: () => lastOnScreen,
+    getLastTarget: () => lastTarget,
     getPaneSessions: () => [...paneSessions],
     /**
      * Whether this Session has a GeoGebra pane open right now.
@@ -501,11 +590,17 @@ function createBridge() {
 function describeRouting(bridge) {
   const target = bridge.getSession()
   const onScreen = bridge.getOnScreen()
+  const addressed = bridge.getLastTarget()
   if (target === null || target === undefined) return '最近一次操作：尚未执行过'
   if (onScreen === null || onScreen === undefined) {
     return `最近一次操作作用于会话：${target}（屏幕上的会话当时未知）`
   }
   if (String(target) === String(onScreen)) return `最近一次操作作用于会话：${target}（与屏幕一致）`
+  // Addressed batches land on the calling session by design, even while the
+  // person is looking at another one — that is what keeps both sides coupled.
+  if (addressed !== null && String(addressed) === String(target)) {
+    return `最近一次操作作用于会话：${target}（按目标会话路由；屏幕上是 ${onScreen}）`
+  }
   return `⚠ 串会话：命令打到了 ${target}，但屏幕上是 ${onScreen}`
 }
 
@@ -790,7 +885,38 @@ function registerPrompt(scope, bridge) {
  * `defineTool`, so the plugin needs no `@deepseek-ai/dsh-tools` import and stays
  * loadable and testable on its own.
  */
-function registerTools(scope, bridge) {
+/**
+ * Route one browser-bound tool call.
+ *
+ * 'poll' rides the proven HTTP round trip; 'remote' pushes through the
+ * per-session broker and leaves the poll loop for persistence mirroring. Both
+ * return the same canonical value shape, so tool bodies do not fork.
+ */
+async function driveBrowser(bridge, routing, exec, toolName, extra = {}) {
+  // Address the batch to the calling agent's session: whichever window polls,
+  // whichever session is on screen, the work lands on the caller's own board.
+  const targetSession = exec?.agent?.id !== undefined ? String(exec.agent.id) : undefined
+  if (routing?.transport === 'remote' && routing.broker !== null && routing.opener !== null
+    && targetSession !== undefined) {
+    try {
+      if (toolName === 'geogebra_open') {
+        const opened = await routing.opener.open(targetSession)
+        return { ok: true, open: { opened: true, ready: opened.ready ?? true }, objects: [] }
+      }
+      const result = await routing.broker.run(targetSession, toolName, extra)
+      return { ok: true, ...(result && typeof result === 'object' ? result : {}) }
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error), results: [], objects: (bridge.getObjects() ?? []) }
+    }
+  }
+  return extra.commands === undefined
+    ? bridge.enqueue([], extra, targetSession)
+    : bridge.enqueue(extra.commands, {}, targetSession)
+}
+
+function registerTools(scope, bridge, attachments, routing) {
+  // `attachments` is a getter for the attachment store: the tools run long after
+  // registration, and the store may mount between the two.
   const text = (value) => [{ type: 'text', text: String(value) }]
   const output = { schema: { type: 'string' }, render: (_args, value) => text(value) }
 
@@ -838,11 +964,26 @@ function registerTools(scope, bridge) {
         additionalProperties: false,
       },
       output,
-      async execute(args) {
+      async execute(args, exec) {
         const commands = (Array.isArray(args?.commands) ? args.commands : [])
           .map((c) => String(c ?? '').trim())
           .filter((c) => c !== '')
         if (commands.length === 0) return '没有给出任何命令。'
+
+        // Script execution runs inside the applet and turns text into further
+        // command invocations, so a crafted batch could do more than the person
+        // asked for. Refused outright; `allowUnknown` does not lift this — the
+        // model asking on its own behalf is exactly the threat.
+        const risky = riskyCommands(commands.flatMap((line) => extractCommandNames(line)))
+        if (risky.length > 0) {
+          return [
+            '没有执行：这些指令会在画板里执行脚本或动态求值命令，属于注入面，本工具一律拒绝。',
+            '',
+            `涉及：${[...new Set(risky)].join('、')}`,
+            '',
+            '想要的效果请直接用静态指令表达（逐条列出真正要执行的命令），而不是让画板替你执行文本。',
+          ].join('\n')
+        }
 
         // Refuse before spending a round trip. GeoGebra answers a bad command
         // with silence, so the only honest check is the catalog — and a name that
@@ -864,7 +1005,7 @@ function registerTools(scope, bridge) {
           // genuinely wrong name is caught by the per-command verdict below.
         }
 
-        const answer = await bridge.enqueue(commands)
+        const answer = await driveBrowser(bridge, routing, exec, 'geogebra_do', { commands })
         const lines = []
         if (answer.error !== undefined) lines.push(`执行未完成：${answer.error}`)
         for (const result of answer.results) {
@@ -893,9 +1034,9 @@ function registerTools(scope, bridge) {
       ].join(''),
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       output,
-      async execute() {
+      async execute(_args, exec) {
         // An empty batch is a snapshot request: the browser reports its objects.
-        const answer = await bridge.enqueue([])
+        const answer = await driveBrowser(bridge, routing, exec, 'geogebra_state', {})
         const saved = bridge.savedKeys()
         const pane = bridge.getPaneSessions()
         const persist = [
@@ -910,6 +1051,234 @@ function registerTools(scope, bridge) {
           return [`读取失败：${answer.error}`, ...persist].join('\n')
         }
         return [describeObjects(answer.objects), ...persist].join('\n')
+      },
+    },
+    {
+      name: 'geogebra_open',
+      description: [
+        '打开并就绪当前会话的 GeoGebra 画板：返回 opened:true, ready:true —— 返回前已等待画板真正就绪（pane 展开且 applet 挂载完成）。',
+        '使用：开始作图或读图前显式确保画板可用；重复调用只展开/聚焦，不清空已有作图。',
+        '边界：不创建任何对象、不切换其它会话、不返回截图；当前会话不在屏幕上或加载超时时报错。',
+        '多窗口：检测到同一会话被多个窗口同时打开时，所有画板命令都会被宿主拒绝 —— 先关闭多余窗口。',
+      ].join(''),
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output,
+      async execute(_args, exec) {
+        const answer = await driveBrowser(bridge, routing, exec, 'geogebra_open', { open: {} })
+        const open = answer.open
+        if (open?.opened === true) {
+          const lines = ['GeoGebra 画板已打开并就绪（opened:true, ready:true）。']
+          const count = (answer.objects ?? []).length
+          if (count > 0) lines.push(`当前作图 ${count} 个对象 —— 直接在其上继续，不必重画。`)
+          return lines.join('\n')
+        }
+        return [
+          `打开未完成：${open?.error ?? answer.error ?? '未知原因'}`,
+          '',
+          '确认当前会话在屏幕上、右侧栏可以打开，然后重试。也可以先调 geogebra_state 看存档诊断。',
+        ].join('\n')
+      },
+    },
+    {
+      name: 'geogebra_screenshot',
+      description: [
+        '截取当前画板的一帧，作为图片直接返回 —— 用来看图判断视觉效果：图形是否挤在一起、标签是否重叠、视野是否合适。',
+        '命令全部 ✓ 不等于视觉验收通过：大改动、样式调整之后建议截一张看。',
+        '这是当前帧的像素，不证明数学正确性（数学条件用 geogebra_verify 核验）；截图前可先调好视野。',
+        'pane 未打开时会自动打开。个别 build 不支持截图时如实报错，不伪造图片。',
+      ].join(''),
+      parameters: {
+        type: 'object',
+        properties: {
+          transparent: { type: 'boolean', description: '截图是否透明底，默认 false（白底）。' },
+          exportScale: { type: 'number', description: '导出缩放，默认 1。0.25 只够布局粗看。' },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            error: { type: 'string' },
+            image: {
+              type: 'object',
+              properties: {
+                attachment: { type: 'object' },
+                width: { type: 'number' },
+                height: { type: 'number' },
+                bytes: { type: 'number' },
+                method: { type: 'string' },
+              },
+              required: ['attachment', 'width', 'height'],
+            },
+            objects: { type: 'number' },
+          },
+          required: ['ok'],
+        },
+        render: (_args, value) => {
+          const image = value?.image
+          if (value?.ok === true && image?.attachment !== undefined && image?.attachment !== null) {
+            return [
+              { type: 'text', text: `画板截图 ${image.width}x${image.height}px（${image.method ?? 'png'}，画板共 ${value.objects ?? 0} 个对象）。图片在下方 —— 先看图再描述或修正。` },
+              { type: 'image', attachment: image.attachment },
+            ]
+          }
+          return [{ type: 'text', text: `截图未完成：${value?.error ?? '未知原因'}。画板内容不受影响。` }]
+        },
+      },
+      async execute(args, exec) {
+        const transparent = args?.transparent === true
+        const scaleRaw = Number(args?.exportScale)
+        const exportScale = Number.isFinite(scaleRaw) && scaleRaw > 0 && scaleRaw <= 4 ? scaleRaw : 1
+        const store = attachments()
+        if (store === null || store === undefined) {
+          return { ok: false, error: 'attachments 服务不可用（当前宿主组合没有图片附件存储），截图无法回传' }
+        }
+        const answer = await driveBrowser(bridge, routing, exec, 'geogebra_screenshot', { capture: { transparent, exportScale } })
+        if (answer.error !== undefined) return { ok: false, error: answer.error }
+        const capture = answer.capture
+        if (!capture || typeof capture.data !== 'string' || capture.data === '') {
+          return { ok: false, error: capture?.error ?? '浏览器没有返回图片数据' }
+        }
+        const bytes = Buffer.from(capture.data, 'base64')
+        if (bytes.length === 0) return { ok: false, error: '截图数据解码为空' }
+        let ref
+        try {
+          [ref] = await store.saveImages([{ data: new Uint8Array(bytes), mediaType: 'image/png', name: 'geogebra-canvas.png' }])
+        } catch (error) {
+          return { ok: false, error: `附件服务拒绝了截图：${error?.message ?? error}` }
+        }
+        return {
+          ok: true,
+          image: { attachment: ref, width: ref.width, height: ref.height, bytes: ref.bytes, method: capture.method ?? 'png' },
+          objects: (answer.objects ?? []).length,
+        }
+      },
+    },
+    {
+      name: 'geogebra_verify',
+      description: [
+        '核验画出的图是否满足条件：把每个条件写成 GeoGebra 表达式（必须引用已有对象），在画板上求值并与期望值对比，返回三态结果。',
+        'passed（满足）/ failed（不满足）/ unverified（证据不足：表达式未定义、求值失败、或偏差落在置信带中间 —— unverified 不是通过）。',
+        '**期望值必须先算后写**：从题设独立推导，不许照抄上一轮观测或画板现值 —— 拿画板自己的输出当期望值是套套逻辑，永远「通过」却什么都没证明。',
+        '纯常量表达式（不引用任何作图对象）会被直接拒判为 unverified。',
+        '本工具判定「画出的图满足你声称的条件」，不判定原题解出；无采样扫描，不构成一般性证明。数值容差默认 1e-6（相对）。',
+      ].join(''),
+      parameters: {
+        type: 'object',
+        properties: {
+          checks: {
+            type: 'array',
+            description: '条件列表，每条对应题干里的一个已知条件或要求。',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string', description: '这条检查对应题干里的哪个条件（简短）。' },
+                expression: { type: 'string', description: 'GeoGebra 表达式，必须引用已有对象，求值为数值或布尔。' },
+                expected: { description: '期望值：数值或布尔，从题设独立推导（先算后写）。' },
+                tolerance: { type: 'number', description: '相对容差，默认 1e-6。' },
+              },
+              required: ['expression', 'expected'],
+            },
+          },
+        },
+        required: ['checks'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            results: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  label: { type: 'string' },
+                  expression: { type: 'string' },
+                  expected: {},
+                  actual: {},
+                  status: { type: 'string' },
+                  note: { type: 'string' },
+                },
+                required: ['expression', 'status'],
+              },
+            },
+            passed: { type: 'number' },
+            failed: { type: 'number' },
+            unverified: { type: 'number' },
+            objects: { type: 'number' },
+          },
+          required: ['results'],
+        },
+        render: (_args, value) => {
+          const results = Array.isArray(value?.results) ? value.results : []
+          const mark = { passed: '✓', failed: '✗', unverified: '?' }
+          const lines = results.map((r) => {
+            const actual = r.actual === undefined || r.actual === null ? '(未得值)' : String(r.actual)
+            return `${mark[r.status] ?? '?'} [${r.status}] ${r.label ? `${r.label}：` : ''}${r.expression} → ${actual}（期望 ${String(r.expected)}）${r.note ? `  —— ${r.note}` : ''}`
+          })
+          if (lines.length === 0) lines.push('（没有可核验的检查项）')
+          lines.push('', `通过 ${value?.passed ?? 0} · 不满足 ${value?.failed ?? 0} · 证据不足 ${value?.unverified ?? 0}`)
+          if ((value?.failed ?? 0) + (value?.unverified ?? 0) > 0) {
+            lines.push('✗ 是画错了要修图；? 是证据不足要补证据 —— 都不要靠改期望值来「通过」。')
+          }
+          lines.push('', describeObjects(value?.objects))
+          return [{ type: 'text', text: lines.join('\n') }]
+        },
+      },
+      async execute(args, exec) {
+        const raw = Array.isArray(args?.checks) ? args.checks : []
+        const known = knownObjectNames(bridge)
+        const knownSet = new Set(known)
+        const results = []
+        const forward = []
+        for (const [index, item] of raw.entries()) {
+          const check = item && typeof item === 'object' ? item : {}
+          const label = typeof check.label === 'string' ? check.label : `check ${index + 1}`
+          const expression = String(check.expression ?? '').trim()
+          const expected = check.expected
+          if (typeof expected !== 'number' && typeof expected !== 'boolean') {
+            results.push({ label, expression, expected, status: 'unverified', note: 'expected 必须是 number 或 boolean' })
+            continue
+          }
+          if (expression === '') {
+            results.push({ label, expression, expected, status: 'unverified', note: '缺 expression' })
+            continue
+          }
+          // Anti-tautology: an expression that names none of the drawn objects
+          // verifies the model's arithmetic, not the drawing.
+          const tokens = expression.match(/[A-Za-z\u0370-\u03ff][A-Za-z0-9_]*/gu) ?? []
+          const refers = tokens.some((token) => knownSet.has(token))
+          if (known.length > 0 && !refers) {
+            results.push({ label, expression, expected, status: 'unverified', note: '表达式没有引用任何作图对象 —— 疑似套套逻辑：检查应作用在画出的对象上，期望值应从题设推导' })
+            continue
+          }
+          const tolerance = Number(check.tolerance)
+          forward.push({
+            label,
+            expression,
+            expected,
+            ...Number.isFinite(tolerance) && tolerance > 0 ? { tolerance } : {},
+          })
+        }
+        let executed = []
+        let objectsCount = (bridge.getObjects() ?? []).length
+        if (forward.length > 0) {
+          const answer = await driveBrowser(bridge, routing, exec, 'geogebra_verify', { verify: { checks: forward } })
+          objectsCount = (answer.objects ?? objectsCount).length
+          if (answer.error !== undefined) {
+            for (const check of forward) {
+              results.push({ label: check.label, expression: check.expression, expected: check.expected, status: 'unverified', note: answer.error })
+            }
+          } else {
+            executed = Array.isArray(answer.verify?.results) ? answer.verify.results : []
+          }
+        }
+        const all = [...results, ...executed]
+        const count = (status) => all.filter((r) => r.status === status).length
+        return { results: all, passed: count('passed'), failed: count('failed'), unverified: count('unverified'), objects: objectsCount }
       },
     },
     {
@@ -973,7 +1342,7 @@ function registerTools(scope, bridge) {
         additionalProperties: false,
       },
       output,
-      async execute(args) {
+      async execute(args, exec) {
         const raw = typeof args?.perspective === 'string' ? args.perspective.trim() : ''
         const name = typeof args?.view === 'string' ? args.view.trim() : ''
         const preset = VIEW_PRESETS[name]
@@ -982,7 +1351,7 @@ function registerTools(scope, bridge) {
           return `请给出 view（${Object.keys(VIEW_PRESETS).join(' / ')}）或 perspective。`
         }
 
-        const answer = await bridge.enqueue([], { view: { perspective } })
+        const answer = await driveBrowser(bridge, routing, exec, 'geogebra_view', { view: { perspective } })
         if (answer.error !== undefined) return `切换视角未完成：${answer.error}`
         const lines = [describeView(raw !== '' ? `perspective=${raw}` : name, raw !== '' ? undefined : preset, answer)]
         const count = (answer.objects ?? []).length
@@ -1008,9 +1377,9 @@ function registerTools(scope, bridge) {
         additionalProperties: false,
       },
       output,
-      async execute(args) {
+      async execute(args, exec) {
         const format = args?.format === 'xml' ? 'xml' : 'ggb'
-        const answer = await bridge.enqueue([], { export: { format } })
+        const answer = await driveBrowser(bridge, routing, exec, 'geogebra_export', { export: { format } })
         if (answer.error !== undefined) return `导出未完成：${answer.error}`
         const payload = answer.export
         if (payload?.error !== undefined) return `导出失败：${payload.error}`
@@ -1095,6 +1464,10 @@ function registerTools(scope, bridge) {
           const mark = line.unknown.length > 0 ? '✗' : line.uncertain.length > 0 ? '?' : '✓'
           return `${mark} ${line.command}${names}`
         })
+        const risky = riskyCommands(lines.flatMap((line) => line.names))
+        if (risky.length > 0) {
+          report.push('', `⚠ 脚本执行类指令（${[...new Set(risky)].join('、')}）：geogebra_do 会直接拒绝它们 —— 这类指令在画板里执行脚本或动态求值命令，属于注入面。`)
+        }
         if (unknown.length > 0) {
           report.push('', `发现 ${unknown.length} 个不存在的指令：`, '', describeUnknownCommands(unknown))
         }
@@ -1186,6 +1559,57 @@ export function apply(ctx, config = {}) {
   const ggbDir = config.geogebraDir ?? DEFAULT_GGB_DIR
   const ggbPresent = existsSync(join(ggbDir, GGB_ENTRY))
   const bridge = createBridge()
+  // Command transport. 'poll' is the proven HTTP round trip; 'remote' routes
+  // tool dispatch through the native Typert Remote (push, real cancellation).
+  // The channels coexist by design: the browser keeps its poll loop for
+  // persistence and change mirroring either way.
+  const routing = {
+    transport: config.transport === 'remote' ? 'remote' : 'poll',
+    broker: null,
+    opener: null,
+  }
+  // Screenshot returns need the attachment store. It mounts per composition, so
+  // the tools read it through this getter at call time instead of capturing a
+  // possibly-still-absent reference at registration time.
+  let attachmentStore = null
+
+  // The native Remote needs the typert registry; absent there, 'remote'
+  // silently degrades to 'poll' instead of refusing to load.
+  ctx.inject(['typert'], (scope) => {
+    if (scope.typert === undefined || typeof scope.typert.register !== 'function') return
+    const broker = new NativeBroker({ timeoutMs: COMMAND_TIMEOUT_MS })
+    const opener = new CanvasOpener(broker, COMMAND_TIMEOUT_MS)
+    ctx.effect(() => () => {
+      broker.dispose()
+      opener.dispose()
+    }, 'geogebra-dsh: native broker')
+    void registerNativeRemote(scope, broker, opener).then(() => {
+      routing.broker = broker
+      routing.opener = opener
+      noteDiag({ event: 'native-remote-registered', detail: { namespace: 'geogebraCanvas' } })
+    }).catch((error) => {
+      noteDiag({ event: 'native-remote-failed', detail: { message: String(error?.message ?? error) } })
+    })
+  })
+
+  // Client-side diagnostics, appended one JSON line per event. A slot
+  // registration can fail where nothing is visible — the entry is simply not
+  // rendered — so "the panel did not appear" has to be answerable from a file.
+  // Capped: a render loop must not fill the disk.
+  const DIAG_LIMIT = 400
+  let diagWrites = 0
+  function noteDiag(payload) {
+    if (diagWrites >= DIAG_LIMIT) return { writes: diagWrites, capped: true }
+    diagWrites += 1
+    const file = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'geogebra-dsh', 'diag.log')
+    try {
+      mkdirSync(dirname(file), { recursive: true })
+      appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), ...payload })}\n`)
+      return { writes: diagWrites, file }
+    } catch (error) {
+      return { writes: diagWrites, error: String(error?.message ?? error) }
+    }
+  }
 
   const ggb = {
     available: ggbPresent,
@@ -1206,7 +1630,12 @@ export function apply(ctx, config = {}) {
       // The browser half's channel. `poll`/`report`/`changes` carry the applet
       // exchange, `save-state`/`load-state` the construction that outlives the
       // pane, and `info` stays what the pane reads for its own diagnostics.
+      //
+      // `diag` exists because a slot registration can fail where no one can see
+      // it: the client writes one line per event here, so "the panel did not
+      // appear" can be answered from a file instead of from guesswork.
       const answer = endpoint === 'info' ? { ok: true, value: snapshot(ctx, ggb, bridge) }
+        : endpoint === 'diag' ? { ok: true, value: noteDiag(payload) }
         : endpoint === 'poll' ? { ok: true, value: bridge.poll(payload) }
         : endpoint === 'report' ? { ok: true, value: bridge.report(payload) }
         : endpoint === 'changes' ? { ok: true, value: bridge.noteChanges(payload?.changes) }
@@ -1258,7 +1687,8 @@ export function apply(ctx, config = {}) {
   })
 
   // The agent-facing tools. Optional for the same reason as the routes above.
-  ctx.inject(['tools'], (scope) => registerTools(scope, bridge))
+  ctx.inject(['attachments'], (scope) => { attachmentStore = scope.attachments })
+  ctx.inject(['tools'], (scope) => registerTools(scope, bridge, () => attachmentStore, routing))
 
   // How to work with those tools. A tool schema says what a tool does; it cannot
   // say "understand the problem first, then send the whole construction at once" —
@@ -1267,4 +1697,4 @@ export function apply(ctx, config = {}) {
 }
 
 export default { name, inject, apply }
-export { registerPrompt, promptSessionId, PROMPT_TEXT, PROMPT_ORDER }
+export { registerPrompt, promptSessionId, PROMPT_TEXT, PROMPT_ORDER, createBridge }

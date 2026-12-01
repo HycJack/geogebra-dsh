@@ -19,6 +19,22 @@ export { COMMANDS, COMMAND_INDEX, COMMAND_COUNT }
 
 export const COMMAND_DOCS_BASE = 'https://geogebra.github.io/docs/manual/en/commands/'
 
+/**
+ * Commands that run scripts or dynamic command text inside the applet.
+ *
+ * They are valid GeoGebra, and the applet would execute them — that is exactly
+ * the problem: `Execute` turns text into command invocations and the *Script
+ * commands fire object scripts, so a prompt-crafted batch could execute more
+ * than the person asked for. The tools refuse them outright; there is no
+ * override, because the model asking on its own behalf is the threat.
+ */
+export const RISKY_COMMANDS = new Set(['EXECUTE', 'EXECUTEBATCH', 'RUNCLICKSCRIPT', 'RUNUPDATESCRIPT'])
+
+/** The risky command names present in one list of raw command lines' names. */
+export function riskyCommands(names) {
+  return names.filter((name) => RISKY_COMMANDS.has(String(name ?? '').toUpperCase()))
+}
+
 /** The manual page for one command name. */
 export function commandDocUrl(name) {
   return `${COMMAND_DOCS_BASE}${encodeURIComponent(String(name ?? ''))}/`

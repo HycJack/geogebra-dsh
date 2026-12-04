@@ -1,6 +1,6 @@
 {
   "name": "geogebra-dsh",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "A small DSH panel: a sidebar entry that lists recent conversations and jumps to them",
   "type": "module",

@@ -576,10 +576,11 @@ function createBridge() {
      * verify preflight's known-object set) would read a stale mirror — the
      * anti-tautology guard would silently go blind in remote mode.
      */
-    noteMirror: (nextObjects, session, onScreen) => {
+    noteMirror: (nextObjects, session, onScreen, nextPersist) => {
       if (Array.isArray(nextObjects)) objects = nextObjects
       if (typeof session === 'string' && session !== '') lastSession = session
       if (onScreen !== undefined) lastOnScreen = onScreen
+      if (Array.isArray(nextPersist)) persist = nextPersist
     },
     getPaneSessions: () => [...paneSessions],
     /**
@@ -933,7 +934,7 @@ async function driveBrowser(bridge, routing, exec, toolName, extra = {}) {
       const result = await routing.broker.run(targetSession, toolName, extra)
       const value = { ok: true, ...(result && typeof result === 'object' ? result : {}) }
       if (result && typeof result === 'object') {
-        bridge.noteMirror(result.objects, result.session, result.onScreen)
+        bridge.noteMirror(result.objects, result.session, result.onScreen, result.persist)
       }
       return value
     } catch (error) {
@@ -1239,7 +1240,7 @@ function registerTools(scope, bridge, attachments, routing) {
             passed: { type: 'number' },
             failed: { type: 'number' },
             unverified: { type: 'number' },
-            objects: { type: 'number' },
+            objects: { type: 'array', items: { type: 'object' } },
           },
           required: ['results'],
         },
@@ -1295,10 +1296,10 @@ function registerTools(scope, bridge, attachments, routing) {
           })
         }
         let executed = []
-        let objectsCount = (bridge.getObjects() ?? []).length
+        let objectsReported = []
         if (forward.length > 0) {
           const answer = await driveBrowser(bridge, routing, exec, 'geogebra_verify', { verify: { checks: forward } })
-          objectsCount = (answer.objects ?? objectsCount).length
+          objectsReported = Array.isArray(answer.objects) ? answer.objects : (bridge.getObjects() ?? [])
           if (answer.error !== undefined) {
             for (const check of forward) {
               results.push({ label: check.label, expression: check.expression, expected: check.expected, status: 'unverified', note: answer.error })
@@ -1306,10 +1307,12 @@ function registerTools(scope, bridge, attachments, routing) {
           } else {
             executed = Array.isArray(answer.verify?.results) ? answer.verify.results : []
           }
+        } else {
+          objectsReported = bridge.getObjects() ?? []
         }
         const all = [...results, ...executed]
         const count = (status) => all.filter((r) => r.status === status).length
-        return { results: all, passed: count('passed'), failed: count('failed'), unverified: count('unverified'), objects: objectsCount }
+        return { results: all, passed: count('passed'), failed: count('failed'), unverified: count('unverified'), objects: objectsReported }
       },
     },
     {

@@ -170,6 +170,30 @@ const sameText = h.text('geogebra_state', await (async () => {
 ok('一致时说明「与屏幕一致」', sameText.includes('与屏幕一致'))
 
 // ---------------------------------------------------------------------------
+section('verify：字符串形状的期望值不该被读成「证据不足」')
+
+{
+  const verify = h.tool('geogebra_verify')
+  // A quoted number IS that number. Judging the shape instead of the value turned
+  // an honest check into 证据不足, which reads as "the drawing may not satisfy
+  // this" when nothing was ever compared. Real-machine testing produced exactly
+  // that: four checks, all rejected, for nothing but JSON quoting.
+  const constant = await verify.execute({ checks: [{ expression: '1==1', expected: '1.5707963267948966', label: 'quoted' }] })
+  const note = constant.results?.[0]?.note ?? ''
+  ok('数字字符串被读成数字（于是按纯常量拒判，而不是按类型拒判）',
+    note.includes('纯常量') && !note.includes('必须是 number'), note)
+
+  const truthy = await verify.execute({ checks: [{ expression: '1==1', expected: 'true', label: 'bool' }] })
+  ok('字符串 "true" 被读成布尔', (truthy.results?.[0]?.note ?? '').includes('纯常量'),
+    truthy.results?.[0]?.note ?? '')
+
+  const garbage = await verify.execute({ checks: [{ expression: 'A', expected: 'abc', label: 'bad' }] })
+  const bad = garbage.results?.[0]?.note ?? ''
+  ok('真正无效的期望值仍被拒，并说明收到的是什么',
+    bad.includes('必须是 number') && bad.includes('abc'), bad)
+}
+
+// ---------------------------------------------------------------------------
 section('客户端半：pane 注册与按钮')
 
 const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')

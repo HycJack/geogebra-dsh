@@ -54,7 +54,16 @@
   - 回归 73/73，零残留引用。
 - [x] **浏览器半边终于有测试了**：`test/browser.mjs` 搭一个假 `window`（`__ModuleLoader__`、React 桩、fetch 跳转宿主端点、可手动触发的定时器）让 `lib/client.js` 原样加载，跑真实的 poll 循环。用例：寻址批次落到目标会话的画板、**目标画板在开机时不调 opener**（旧代码必调一次 `openTab`，等于把刚起来的 pane 关掉）、批次执行后对象进构造。opener 这条做过反证——把 `resolveTargetApplet` 换回旧实现它立刻失败（opener 被调 1 次）。
 - [x] 顺带修掉 `resolveTargetApplet` 的另一半：**目标会话不在屏幕上时旧代码根本不可能成功**——它等的是 `applet()`，而 `applet()` 只回答「屏幕上那个会话」的 applet；「不在屏幕上」的分支永远走不到，只会白等 5 秒。现在先按 frame 注册表取，只有注册表里没有该会话的帧时才要求它在屏幕上并打开。回归 95/95。
-- [ ] 场景读回增强：`geogebra_state` 补主视口范围、对象可见性；依赖只报可确认的命名输入，解析不出标 unresolved。（design §3.4）- [ ] persist 日志轮转：宿主持久化落盘（当前仅内存，重启丢），上限与淘汰策略对齐 constructions。
+
+### P0-G 真机验收（2026-12-04，transport=remote）
+
+- [x] `geogebra_open` / `geogebra_do` / `geogebra_state` / `geogebra_screenshot` 全链路实跑通过：6 条命令输入（以 AB 为直径的圆 + 圆上点 C），构造读回 9 个对象，截图 297×486 目视正确（∠ACB=90°、两腰 =√2）。
+- [x] **`geogebra_verify` 的 `expected` 只认 number/boolean 是缺陷**：模型把数字写成字符串是常态（`"expected": "1.4142"`），而带引号的数字就是那个数字。旧代码判形状不判值，一次诚实的核验变成 `unverified`，读起来像「图画得不对」，可其实一个字都没比过。真机上连发 4 次全部命中这条，就是这么被发现的。现改为 `coerceExpected()`：数字 / 布尔 / 数字字符串 / `"true"` `"false"` 都读成值，真正无值的形状仍拒判，且消息里报出**实际收到的类型和内容**。反证过：换回旧写法，两条新用例立刻红。
+- [ ] **未解决（需真机再确认）**：pane 会在几秒内自己卸掉（diag 里 frames 从 1 条变 0 条，相隔 2~4 秒），随后 `geogebra_screenshot` 报「没有已连接的浏览器端」。反复 `geogebra_open` 后又能连上并截图成功，说明不是死锁；怀疑是 `openTab` 这类开关语义被二次调用，或侧栏切换本就会卸载。要看清得在浏览器端记 `frames-snapshot` 的调用者。
+- [ ] **未解决（同上）**：卸载时会记一条 `保存 未完成 —— 没有 applet`。本次没丢图（17:35:58 已保存 7486 字节并按存档恢复），但「编辑后立刻关 pane」这一路径没验证过，可能丢最后一次改动。
+- [ ] **未完成**：`geogebra_verify` 的新 `coerceExpected` 尚未在运行中的宿主上生效——宿主那一半不热重载，需重启 DSH 或重载插件后才能真机复验字符串期望值。源码副本与 profile 副本都已更新，单测 98/98。
+- [ ] 场景读回增强：`geogebra_state` 补主视口范围、对象可见性；依赖只报可确认的命名输入，解析不出标 unresolved。（design §3.4）
+- [ ] persist 日志轮转：宿主持久化落盘（当前仅内存，重启丢），上限与淘汰策略对齐 constructions。
 - [ ] dock 画板复活评估：若恢复，必须先解决 shell.overlay 槽不传 sessionId 的问题（sid:null），否则继续闲置。
 - [ ] 工具描述全量重写为「返回/使用/边界」三段式（对齐参考项目纪律）。
 - [ ] `geogebra_check` 升级为可搜索的命令目录（对齐 geochat_search_commands：关键词/中文别名/语法/示例）。

@@ -1007,6 +1007,34 @@ function registerTools(scope, bridge, attachments, routing) {
   const text = (value) => [{ type: 'text', text: String(value) }]
   const output = { schema: { type: 'string' }, render: (_args, value) => text(value) }
 
+  /**
+   * Read an `expected` value as the number or boolean it denotes.
+   *
+   * Models quote numbers constantly — `"expected": "1.4142"` — and a quoted number
+   * IS that number. Judging the shape instead of the value turned an honest check
+   * into 证据不足, which reads as "the drawing may not satisfy this" when nothing was
+   * ever compared. Returns undefined only for shapes that carry no value at all.
+   */
+  const coerceExpected = (value) => {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+    if (typeof value === 'boolean') return value
+    if (typeof value !== 'string') return undefined
+    const trimmed = value.trim()
+    if (trimmed === '') return undefined
+    if (trimmed === 'true') return true
+    if (trimmed === 'false') return false
+    const parsed = Number(trimmed)
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+
+  /** Say what was actually received, so a bad shape is fixable from the message. */
+  const describeValue = (value) => {
+    if (value === null) return 'null'
+    if (Array.isArray(value)) return 'array'
+    if (typeof value === 'string') return `字符串 "${value}"`
+    return typeof value
+  }
+
   const tools = [
     {
       name: 'geogebra_do',
@@ -1329,9 +1357,9 @@ function registerTools(scope, bridge, attachments, routing) {
           const check = item && typeof item === 'object' ? item : {}
           const label = typeof check.label === 'string' ? check.label : `check ${index + 1}`
           const expression = String(check.expression ?? '').trim()
-          const expected = check.expected
-          if (typeof expected !== 'number' && typeof expected !== 'boolean') {
-            results.push({ label, expression, expected, status: 'unverified', note: 'expected 必须是 number 或 boolean' })
+          const expected = coerceExpected(check.expected)
+          if (expected === undefined) {
+            results.push({ label, expression, expected: check.expected, status: 'unverified', note: `expected 必须是 number 或 boolean（实际收到 ${describeValue(check.expected)}）` })
             continue
           }
           if (expression === '') {

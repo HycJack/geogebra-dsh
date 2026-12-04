@@ -154,10 +154,18 @@ export const APP_PARAMETERS = {
 // ---------------------------------------------------------------------------
 // Command-name extraction and validation
 
-const IDENTIFIER_CALL = /([A-Za-z][A-Za-z0-9_]*)\s*\(/g
+// `Name(` AND `Name[`. GeoGebra's own command XML writes argument lists with
+// square brackets, and its parser tokenises them (it has an `UnbalancedBrackets`
+// error code), so a name this regex skipped would never reach the catalog check or
+// the risky-command guard — both would report "nothing to see" about text they
+// never looked at. Whether the input bar executes `Name[...]` is a separate
+// question; failing open on it is not acceptable either way.
+const IDENTIFIER_CALL = /([A-Za-z][A-Za-z0-9_]*)\s*[(\[]/g
 
-/** Index of the `)` matching the `(` at `openIndex`, skipping string literals. */
-function matchingParen(source, openIndex) {
+/** Index of the bracket closing the one at `openIndex`, skipping string literals. */
+function matchingClose(source, openIndex) {
+  const open = source[openIndex]
+  const close = open === '[' ? ']' : ')'
   let depth = 0
   for (let index = openIndex; index < source.length; index += 1) {
     const character = source[index]
@@ -169,8 +177,8 @@ function matchingParen(source, openIndex) {
       }
       continue
     }
-    if (character === '(') depth += 1
-    else if (character === ')') {
+    if (character === open) depth += 1
+    else if (character === close) {
       depth -= 1
       if (depth === 0) return index
     }
@@ -237,7 +245,7 @@ function maskStrings(source) {
 const FUNCTIONS = new Set([
   'ABS', 'ALT', 'ARG', 'CONJUGATE', 'IMAGINARY', 'REAL', 'SGN', 'SIGN',
   'CEIL', 'FLOOR', 'ROUND', 'SQRT', 'CBRT', 'NROOT',
-  'EXP', 'LD', 'LG', 'LN', 'LOG', 'RANDOM', 'NPR',
+  'EXP', 'LD', 'LG', 'LN', 'LOG', 'RANDOM', 'NPR', 'NCR', 'FRACTIONALPART',
   'ACOS', 'ACOSD', 'ACOSH', 'ACOT', 'ACSC', 'ASEC', 'ASIN', 'ASIND', 'ASINH',
   'ATAN', 'ATAN2', 'ATAN2D', 'ATAND', 'ATANH', 'ARCCOS', 'ARCCOSH', 'ARCSIN',
   'ARCSINH', 'ARCTAN', 'ARCTANH',
@@ -257,7 +265,7 @@ export function extractCommandNames(text) {
   while ((match = IDENTIFIER_CALL.exec(source)) !== null) {
     const name = match[1]
     const open = match.index + match[0].length - 1
-    const close = matchingParen(source, open)
+    const close = matchingClose(source, open)
     // `Name(…) = …` defines a function; it is not a call to a command.
     if (close !== -1 && /^\s*=/.test(source.slice(close + 1))) continue
     // Single letters are how GeoGebra writes user functions and variables.
@@ -268,6 +276,40 @@ export function extractCommandNames(text) {
   }
   return found
 }
+
+/**
+ * The name a line defines, if it defines one (`f(x)=…`, `A=(1,2)`, `c=Circle(A,B)`).
+ *
+ * Only used to grow the known set: a helper defined earlier in the same batch is a
+ * legitimate callee later in that batch, and the browser mirror cannot know about it
+ * yet — the whole batch arrives in one call.
+ */
+const DEFINITION = /^\s*([A-Za-z][A-Za-z0-9_']*)\s*(?:\([^()]*\))?\s*=(?!=)/u
+
+function definitionName(text) {
+  const match = DEFINITION.exec(String(text ?? ''))
+  return match === null ? null : match[1]
+}
+
+/**
+ * Resolve one name against both catalogs: the command table, then the predefined
+ * functions.
+ *
+ * The function half exists because `geogebra_check({name})` used to consult only the
+ * command table, so asking about `sqrt` was answered with "not one of the 549
+ * commands" plus a link to `Sort` — a wrong verdict on a name every drawing uses.
+ */
+export function lookupName(name) {
+  const wanted = String(name ?? '').trim().toUpperCase()
+  if (wanted === '') return null
+  const command = COMMAND_INDEX.get(wanted)
+  if (command !== undefined) return { name: command, kind: 'command' }
+  if (FUNCTIONS.has(wanted)) return { name: String(name).trim(), kind: 'function' }
+  return null
+}
+
+/** Where the predefined-functions half of the catalog is documented. */
+export const FUNCTION_DOCS_URL = 'https://geogebra.github.io/docs/manual/en/Predefined_Functions_and_Operators/'
 
 /** Bounded Levenshtein distance; `max` lets it bail early on hopeless pairs. */
 function editDistance(a, b, max) {
@@ -313,11 +355,43 @@ export function suggestCommand(name, limit = 5) {
 }
 
 /**
+ * Whether a name is close enough to a catalog command to be a misspelling.
+ *
+ * Deliberately tight, and this is the whole difference between a check that helps
+ * and one that blocks work. The loose test this replaced (any non-empty
+ * `suggestCommand` result) also counts a shared substring as a misspelling, which
+ * refused `myPoint(3)`, `circumradius(r)`, `dist(3)` — and, worst of all, a helper
+ * the same batch had just defined. Two signals survive: a bounded edit distance, and
+ * a truncation of a real command name (the `Circl` / `Perpendicula` shape).
+ */
+function likelyTypo(name) {
+  const wanted = String(name ?? '').toUpperCase()
+  if (wanted.length < 3) return false
+  for (const candidate of COMMANDS) {
+    const upper = candidate.toUpperCase()
+    const difference = upper.length - wanted.length
+    // A truncation of a real name: `Circl`, `Perpendicula`. A short prefix that is
+    // nowhere near the full name (`Cir`) is left alone — it is as likely to be the
+    // user's own object as a typo.
+    if (upper.startsWith(wanted) && (difference <= 2 || wanted.length >= 6)) return true
+    // A small edit between names of comparable length: `Circl`/`Circle`,
+    // `Extrema`/`Extremum`. One replacement only, and the length guard is what keeps
+    // `dist` (distance 2 from `Div`) and `myPoint` (distance 2 from `Midpoint` and
+    // from `ToPoint`) out — a two-edit neighbour is not evidence of a misspelling,
+    // and a wrong refusal costs the whole batch.
+    if (wanted.length >= 5 && Math.abs(difference) <= 1 && editDistance(upper, wanted, 1) <= 1) return true
+  }
+  return false
+}
+
+/**
  * Check a batch of command lines against the catalog.
  *
  * `known` carries the names already in the construction: a user-defined object
  * or function is a legitimate callee that the catalog has never heard of, and
- * flagging those would teach the caller to ignore this check.
+ * flagging those would teach the caller to ignore this check. Names defined by an
+ * *earlier line of the same batch* join that set as the batch is walked, because the
+ * recommended working style is to send the whole construction in one call.
  */
 export function validateCommands(commands, known = []) {
   const knownIndex = new Set(known.map((name) => String(name ?? '').toUpperCase()))
@@ -335,13 +409,15 @@ export function validateCommands(commands, known = []) {
       if (COMMAND_INDEX.has(upper) || knownIndex.has(upper)) continue
       // A name with no near neighbour in the command table is far more likely to be
       // the user's own object than a typo, and refusing it blocks real work. Only a
-      // plausible typo (a suggestion exists) is worth stopping the batch for.
-      const target = suggestCommand(name, 1).length > 0 ? unknown : uncertain
+      // plausible typo is worth stopping the batch for.
+      const target = likelyTypo(name) ? unknown : uncertain
       if (target === unknown) { if (!bad.includes(name)) bad.push(name) }
       else if (!unsure.includes(name)) unsure.push(name)
       if (target.has(upper)) target.get(upper).lines.push(text)
       else target.set(upper, { name, lines: [text] })
     }
+    const defined = definitionName(text)
+    if (defined !== null) knownIndex.add(defined.toUpperCase())
     lines.push({ command: text, names, unknown: bad, uncertain: unsure })
   }
 

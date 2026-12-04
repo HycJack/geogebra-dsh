@@ -11,6 +11,9 @@
 
 import { CONNECT_DESCRIPTOR, CONNECT_UI_DESCRIPTOR, NATIVE_PACKAGE, NATIVE_SERVICE, NATIVE_NAMESPACE, NATIVE_PROTOCOL_VERSION, parseUplink, ReplyAssembler } from './native-protocol.js'
 
+/** How long a cancelled call may stay unacknowledged before its stream is ended. */
+const CANCEL_SETTLE_TIMEOUT_MS = 10_000
+
 /** Bounded async queue: many writers, one consumer (the Remote carrier). */
 class DownlinkQueue {
   constructor() {
@@ -58,6 +61,18 @@ export async function* serveCanvasStream(broker, sessionId, uplink, signal, onAt
   let ready = false
   let awaitingCancelSettlement
   let clientClosing = false
+  // A cancelled call is released only by a `cancel-settled` frame. A hung or closed
+  // window never sends one, and then the drain below would wait forever while the
+  // broker kept the session attached-but-draining — the canvas was unusable until
+  // the page reloaded. The deadline turns that into an ordinary stream end.
+  let cancelDeadline
+  const armCancelDeadline = () => {
+    clearTimeout(cancelDeadline)
+    cancelDeadline = setTimeout(() => {
+      downlink.close(new Error('GeoGebra canvas did not acknowledge the cancellation.'))
+    }, CANCEL_SETTLE_TIMEOUT_MS)
+    cancelDeadline.unref?.()
+  }
   const iterator = uplink[Symbol.asyncIterator]()
   const onAbort = () => {
     lease.close('Native canvas Remote was cancelled.')
@@ -69,7 +84,10 @@ export async function* serveCanvasStream(broker, sessionId, uplink, signal, onAt
   const commands = (async () => {
     try {
       for await (const command of lease) {
-        if (command.type === 'cancel') awaitingCancelSettlement = command.id
+        if (command.type === 'cancel') {
+          awaitingCancelSettlement = command.id
+          armCancelDeadline()
+        }
         downlink.push(withGeneration(command, lease.generation))
       }
       if (!awaitingCancelSettlement && !clientClosing) downlink.close()
@@ -105,10 +123,14 @@ export async function* serveCanvasStream(broker, sessionId, uplink, signal, onAt
           continue
         }
         if (frame.type === 'cancel-settled') {
-          if (frame.id !== awaitingCancelSettlement || !lease.acknowledgeCancel(frame.id)) {
-            throw new TypeError('Unexpected native canvas cancellation acknowledgement.')
-          }
+          // A late acknowledgement — the client settled after the broker had already
+          // failed the lease — used to be thrown as a protocol error, which tore down
+          // the whole stream. It is not a violation: the stream is simply finished
+          // with that cancellation either way.
+          if (awaitingCancelSettlement !== frame.id) continue
           awaitingCancelSettlement = undefined
+          clearTimeout(cancelDeadline)
+          lease.acknowledgeCancel(frame.id)
           downlink.close()
           continue
         }
@@ -138,6 +160,7 @@ export async function* serveCanvasStream(broker, sessionId, uplink, signal, onAt
   try {
     for await (const item of downlink) yield item
   } finally {
+    clearTimeout(cancelDeadline)
     signal.removeEventListener('abort', onAbort)
     lease.close('Native canvas Remote ended.')
     releaseOwner?.()

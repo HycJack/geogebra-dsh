@@ -181,7 +181,15 @@ export class NativeBroker {
   attach(sessionId) {
     this.assertLive()
     validateSessionId(sessionId)
-    if (this.sessions.has(sessionId)) throw new Error('A native canvas is already attached to this session.')
+    const existing = this.sessions.get(sessionId)
+    if (existing !== undefined) {
+      // A lease that is no longer open is a corpse: its stream is gone, so nothing
+      // can settle it any more. Replacing it is the only way back without a page
+      // reload — and refusing here is how a transient disconnect used to cost the
+      // session its canvas for the rest of the process's life.
+      if (existing.lease.isOpen()) throw new Error('A native canvas is already attached to this session.')
+      this.sessions.delete(sessionId)
+    }
     const lease = new Lease(sessionId, this)
     this.sessions.set(sessionId, { lease, queue: [], draining: false })
     return lease
@@ -286,6 +294,13 @@ export class NativeBroker {
     if (state.draining || state.active) {
       state.draining = true
       this.rejectState(state, new Error('GeoGebra native canvas connection closed.'), true)
+      // The stream this lease belongs to is over — `detach` is called from its
+      // `finally`. The entry has to go with it: `acknowledgeCancel` is the only other
+      // place that deletes it, and it needs a `cancel-settled` frame that a closed
+      // stream can never send. Leaving the entry behind made every later `attach()`
+      // answer "already attached", i.e. a closed pane cost that session its canvas
+      // until DSH restarted.
+      this.sessions.delete(lease.sessionId)
       lease.forceClosed()
       return
     }

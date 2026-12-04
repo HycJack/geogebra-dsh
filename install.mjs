@@ -9,7 +9,8 @@
 //   node install.mjs                 # 装进默认 profile（desktop）
 //   node install.mjs --profile web   # 装进指定 profile
 //
-// 幂等：重复执行只在缺项时补写，已存在的不动。
+// 幂等：其它项只在缺时补写；geogebra-dsh 的 file: 路径每次都重写 —— 把这个 profile
+// 指向当前这份 checkout 正是本脚本的职责，留着旧路径才是错的。
 
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -65,7 +66,9 @@ function locateBundledPnpm() {
 }
 
 const pnpmScript = locateBundledPnpm()
-const hasPathPnpm = spawnSync('pnpm --version', { shell: true }).status === 0
+// `stdio: 'ignore'`: on a machine without pnpm this probe prints "not recognized"
+// to stderr, which reads like the install itself failed.
+const hasPathPnpm = spawnSync('pnpm --version', { shell: true, stdio: 'ignore' }).status === 0
 
 let result
 if (pnpmScript !== null) {

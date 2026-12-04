@@ -2,7 +2,7 @@
   "name": "geogebra-dsh",
   "version": "0.2.1",
   "private": true,
-  "description": "A small DSH panel: a sidebar entry that lists recent conversations and jumps to them",
+  "description": "Embed a local GeoGebra applet in the DSH right sidebar, driven by tools (draw, verify, screenshot, export)",
   "type": "module",
   "main": "./src/host/index.js",
   "dependencies": {

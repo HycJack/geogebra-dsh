@@ -133,20 +133,23 @@ DSH_PREFER_BUNDLED_PNPM=1 pnpm add "file:/path/to/geogebra-dsh" "dsh-connect-wor
 ## 开发
 
 ```bash
-node test/run.mjs      # 零依赖，50 项
+node test/run.mjs      # 零依赖，95 项
 ```
 
+`test/run.mjs` 覆盖宿主半边；`test/browser.mjs` 给浏览器半边搭了一个假 `window`，
+让 `lib/client.js` 原样跑起来（poll → 路由 → 在 applet 上执行），所以它也在同一套用例里。
+
 源码分两半：`src/host/` 是宿主侧（工具、持久化、系统提示词），`lib/client.js` 是浏览器侧
-（面板、路由、桥）。改动方式与各项取舍见 `docs/implementation.md`。
+（面板、路由、桥）。改动方式与各项取舍见 [`docs/design.md`](./docs/design.md)，未完成与
+已知限制见 [`docs/TODO.md`](./docs/TODO.md)。
 
 ## 文档
 
 | 文件 | 看什么 |
 | --- | --- |
 | [`vendor/README.md`](./vendor/README.md) | 内嵌的 GeoGebra 是哪一版、装了哪些、许可 |
-| `docs/implementation.md` | 实现细节：路由、桥、持久化、提示词注入 |
-| `docs/dsh-plugin-dev.md` | 在 DSH 里写插件的经验与踩坑 |
-| `docs/geogebra.md` | GeoGebra 自身的事实：嵌入、API、哪里静默失败 |
+| [`docs/design.md`](./docs/design.md) | 设计：路由、桥、持久化、提示词注入、原生通道 |
+| [`docs/TODO.md`](./docs/TODO.md) | 做过什么、还剩什么、每次审核修了什么 |
 
 ## 许可
 

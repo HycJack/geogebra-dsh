@@ -90,17 +90,18 @@ export function parseUplink(value) {
     exactKeys(item, ['type', 'generation'], `Native canvas ${item.type}`)
     return { type: item.type, generation }
   }
-  const id = stringField(item, 'id', 128)
+  // `id` is per-branch on purpose: validating it up front made an unknown or
+  // wrong-direction frame report "Invalid id." instead of what actually went wrong.
   if (item.type === 'cancel-settled') {
     exactKeys(item, ['type', 'generation', 'id'], 'Native canvas cancellation acknowledgement')
-    return { type: 'cancel-settled', generation, id }
+    return { type: 'cancel-settled', generation, id: stringField(item, 'id', 128) }
   }
   if (item.type === 'result-start') {
     exactKeys(item, ['type', 'generation', 'id', 'bytes', 'chunks'], 'Native canvas result start')
     return {
       type: 'result-start',
       generation,
-      id,
+      id: stringField(item, 'id', 128),
       bytes: integerField(item, 'bytes', 1, NATIVE_MAX_RESULT_BYTES),
       chunks: integerField(item, 'chunks', 1, Math.ceil(NATIVE_MAX_RESULT_BYTES / NATIVE_REPLY_CHUNK_BYTES)),
     }
@@ -109,11 +110,17 @@ export function parseUplink(value) {
     exactKeys(item, ['type', 'generation', 'id', 'index', 'data'], 'Native canvas result chunk')
     const data = item.data
     if (typeof data !== 'string' || data.length === 0 || data.length > 64 * 1024) throw new TypeError('Invalid result chunk data.')
-    return { type: 'result-chunk', generation, id, index: integerField(item, 'index', 0, 1_000_000), data }
+    return {
+      type: 'result-chunk',
+      generation,
+      id: stringField(item, 'id', 128),
+      index: integerField(item, 'index', 0, 1_000_000),
+      data,
+    }
   }
   if (item.type === 'result-end') {
     exactKeys(item, ['type', 'generation', 'id'], 'Native canvas result end')
-    return { type: 'result-end', generation, id }
+    return { type: 'result-end', generation, id: stringField(item, 'id', 128) }
   }
   throw new TypeError('Unknown native canvas uplink type.')
 }

@@ -34,12 +34,14 @@ import {
   APP_PARAMETERS,
   COMMAND_COUNT,
   COMMAND_DOCS_BASE,
+  FUNCTION_DOCS_URL,
   PERSPECTIVE_SYNTAX,
   RISKY_COMMANDS,
   STANDARD_PERSPECTIVES,
   VIEW_LETTERS,
   commandDocUrl,
   extractCommandNames,
+  lookupName,
   riskyCommands,
   suggestCommand,
   validateCommands,
@@ -79,6 +81,9 @@ const MAX_CHANGES = 300
 // without limit; the oldest Session's drawing is the one dropped.
 const MAX_CONSTRUCTIONS = 20
 const MAX_CONSTRUCTION_BYTES = 2 * 1024 * 1024
+// Objects mirrored per batch. A teaching construction is orders of magnitude below
+// this; the cap exists so a runaway applet cannot grow host memory through `report`.
+const MAX_OBJECTS = 4000
 
 /**
  * Where the GeoGebra guidance sits in the system prompt.
@@ -408,6 +413,11 @@ function createBridge() {
         resolve(value)
       }
       const timer = setTimeout(() => {
+        // Drop it from the queue as well. A batch held for another window (see
+        // `poll`) would otherwise be delivered after its command was already
+        // reported as timed out — the mutation happens, the model has been told it
+        // did not, and the construction no longer matches what anyone believes.
+        queue = queue.filter((batch) => batch.id !== id)
         const missing = targetSession !== undefined && !paneSessions.has(targetSession)
         settle({
           ok: false,
@@ -455,20 +465,49 @@ function createBridge() {
         if (claims.size === 0) windowClaims.delete(id)
       }
     }
-    // Addressing rides WITH the batch (see targetSession): the receiving page
-    // routes it — target frame first, on-screen open only when it matches.
-    // Handing out every queued batch keeps the poll protocol simple. The boot
-    // id lets stale pages (pre-restart) reload themselves instead of turning
-    // into zombie pollers against a bridge whose state they never saw.
-    const commands = queue
-    queue = []
-    return { commands, boot: bootId }
+    // Hold a batch back only when we are demonstrably the WRONG window for it: some
+    // other live window is drawing that Session right now. Handing the whole queue
+    // to whoever polls first is what put an addressed batch in the wrong place — it
+    // was drained (the owning window never saw it) and the command then died at the
+    // timeout with "浏览器没有在超时前回报结果", or ran on a board nobody was looking
+    // at.
+    //
+    // The rule is deliberately "claimed by someone else", not "not claimed by me":
+    // before a Session's pane exists — the first `geogebra_open`, precisely — no
+    // window can claim it, and a stricter rule would hold that batch forever.
+    const claimedByAnother = (sessionId) => {
+      const claims = windowClaims.get(sessionId)
+      if (claims === undefined) return false
+      const now = Date.now()
+      for (const [windowId, at] of claims) {
+        if (windowId === payload?.window) continue
+        if (now - at < CLIENT_ALIVE_MS * 2) return true
+      }
+      return false
+    }
+    const deliver = []
+    const held = []
+    for (const batch of queue) {
+      if (batch.targetSession !== undefined && claimedByAnother(batch.targetSession)) held.push(batch)
+      else deliver.push(batch)
+    }
+    queue = held
+    // The boot id lets stale pages (pre-restart) reload themselves instead of
+    // turning into zombie pollers against a bridge whose state they never saw.
+    return { commands: deliver, boot: bootId }
+  }
+
+  /** Diagnostics from the browser: a render loop must not fill the disk. */
+  function diag(payload) {
+    return noteDiag(payload)
   }
 
   /** Take one batch's outcome, plus the construction it left behind. */
   function report(payload) {
     touch()
-    if (Array.isArray(payload?.objects)) objects = payload.objects
+    // Bounded, because this mirror is rewritten on every batch: an applet that
+    // reports a pathological construction must not grow host memory without limit.
+    if (Array.isArray(payload?.objects)) objects = payload.objects.slice(0, MAX_OBJECTS)
     if (Array.isArray(payload?.persist)) persist = payload.persist
     if (typeof payload?.session === 'string' && payload.session !== '') lastSession = payload.session
     if (payload?.onScreen !== undefined) lastOnScreen = payload.onScreen
@@ -559,6 +598,7 @@ function createBridge() {
     poll,
     report,
     noteChanges,
+    diag,
     attached,
     saveConstruction,
     construction,
@@ -631,7 +671,7 @@ function describeRouting(bridge) {
  * Worth showing because the failure is silent in both directions: guidance that
  * should be there and is not looks exactly like a model that ignored it.
  */
-function describePromptNote(note, bridge) {
+function describePromptNote(note) {
   if (note === null || note === undefined) {
     return `系统提示词：尚未装配过（guidance ${PROMPT_TEXT.length} 字，仅在开着 pane 的会话里注入）`
   }
@@ -662,7 +702,8 @@ function describePersist(entry) {
 }
 
 /** One change record as a line a person (or the model) can read. */
-function describeChange(change) {  const time = new Date(change.at).toLocaleTimeString()
+function describeChange(change) {
+  const time = new Date(change.at).toLocaleTimeString()
   const name = change.name ?? '(未命名)'
   if (change.kind === 'added') return `${time}  新增 ${name}${change.definition ? `  = ${change.definition}` : ''}`
   if (change.kind === 'removed') return `${time}  删除 ${name}`
@@ -812,10 +853,17 @@ function exportFileName(requested) {
     // No leading dot or dash: `../..` must not become a hidden file, and a
     // leading dash reads as a command-line flag in a shell.
     .replace(/^[.\-\s]+/, '')
-    .replace(/\.(ggb|xml)$/i, '')
+    // Trim before stripping the extension, not after: `"foo.ggb "` used to keep its
+    // extension, and the caller then appended a second one (`foo.ggb.ggb`).
     .trim()
+    .replace(/\.(ggb|xml)$/i, '')
+    // Windows strips trailing dots and spaces from names, so a name that is only
+    // those would arrive empty; and `CON`/`NUL`/`COM1` cannot be created at all.
+    .replace(/[.\s]+$/, '')
     .slice(0, 80)
-  return cleaned === '' ? fallback : cleaned
+  const base = cleaned.split('.')[0].toUpperCase()
+  const reserved = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(base)
+  return cleaned === '' || reserved ? `${fallback}${cleaned === '' ? '' : `-${cleaned}`}` : cleaned
 }
 
 /** Where an export goes when the caller names no directory. */
@@ -921,15 +969,22 @@ async function driveBrowser(bridge, routing, exec, toolName, extra = {}) {
     && targetSession !== undefined) {
     try {
       if (toolName === 'geogebra_open') {
+        let remoteFailure
         try {
           const opened = await routing.opener.open(targetSession)
           return { ok: true, open: { opened: true, ready: opened.ready ?? true }, objects: [] }
-        } catch {
-          // No connectUi client yet (the v1 client mounts only the canvas
-          // channel): fall back to the poll bridge, whose open path waits for
-          // the board and refuses when the screen shows another session.
-          return bridge.enqueue([], { open: {} }, targetSession)
+        } catch (error) {
+          // Keep the reason. The fallback used to be completely silent, and that is
+          // how the opener's own `TypeError: ... delay ... undefined` stayed invisible
+          // for as long as it did: every open "worked", just not through this path.
+          remoteFailure = String(error?.message ?? error)
         }
+        // No connectUi client yet (the v1 client mounts only the canvas channel), or
+        // the pane really failed to come up: fall back to the poll bridge, whose open
+        // path waits for the board and refuses when the screen shows another session.
+        const answer = await bridge.enqueue([], { open: {} }, targetSession)
+        if (answer !== null && typeof answer === 'object') answer.remoteOpenError = remoteFailure
+        return answer
       }
       const result = await routing.broker.run(targetSession, toolName, extra)
       const value = { ok: true, ...(result && typeof result === 'object' ? result : {}) }
@@ -1075,7 +1130,7 @@ function registerTools(scope, bridge, attachments, routing) {
           '',
           describeRouting(bridge),
           `开着 GeoGebra pane 的会话：${pane.length === 0 ? '（无）' : pane.join(', ')}`,
-          describePromptNote(bridge.getPromptNote(), bridge),
+          describePromptNote(bridge.getPromptNote()),
           `宿主持有的存档：${saved.length === 0 ? '（无）' : saved.join(', ')}`,
           ...bridge.getPersist().map(describePersist),
         ]
@@ -1100,12 +1155,16 @@ function registerTools(scope, bridge, attachments, routing) {
         const open = answer.open
         if (open?.opened === true) {
           const lines = ['GeoGebra 画板已打开并就绪（opened:true, ready:true）。']
+          // A downgrade that says nothing is indistinguishable from success on the
+          // path it skipped — say it out loud, once.
+          if (answer.remoteOpenError !== undefined) lines.push(`（原生通道这次没用上，已回落到轮询通道：${answer.remoteOpenError}）`)
           const count = (answer.objects ?? []).length
           if (count > 0) lines.push(`当前作图 ${count} 个对象 —— 直接在其上继续，不必重画。`)
           return lines.join('\n')
         }
         return [
           `打开未完成：${open?.error ?? answer.error ?? '未知原因'}`,
+          ...answer.remoteOpenError !== undefined ? [`原生通道：${answer.remoteOpenError}`] : [],
           '',
           '确认当前会话在屏幕上、右侧栏可以打开，然后重试。也可以先调 geogebra_state 看存档诊断。',
         ].join('\n')
@@ -1281,8 +1340,16 @@ function registerTools(scope, bridge, attachments, routing) {
           }
           // Anti-tautology: an expression that names none of the drawn objects
           // verifies the model's arithmetic, not the drawing.
-          const tokens = expression.match(/[A-Za-z\u0370-\u03ff][A-Za-z0-9_]*/gu) ?? []
+          const tokens = expression.match(/[A-Za-z\u0370-\u03ff][A-Za-z0-9_']*/gu) ?? []
           const refers = tokens.some((token) => knownSet.has(token))
+          // A pure constant needs no object list to disqualify: it is arithmetic, and
+          // checking it proves nothing about the board. This branch used to be skipped
+          // whenever the object mirror happened to be empty (`known.length > 0 &&`),
+          // so the one case the tool description promises to reject went through.
+          if (tokens.length === 0) {
+            results.push({ label, expression, expected, status: 'unverified', note: '表达式不含任何标识符（纯常量）—— 它在验证算式，不在验证画出的图' })
+            continue
+          }
           if (known.length > 0 && !refers) {
             results.push({ label, expression, expected, status: 'unverified', note: '表达式没有引用任何作图对象 —— 疑似套套逻辑：检查应作用在画出的对象上，期望值应从题设推导' })
             continue
@@ -1405,7 +1472,7 @@ function registerTools(scope, bridge, attachments, routing) {
         type: 'object',
         properties: {
           name: { type: 'string', description: '文件名，不含扩展名。默认 geogebra-<时间戳>。' },
-          dir: { type: 'string', description: '写入目录（绝对路径）。默认 <DSH_HOME>/geogebra-dsh/exports。' },
+          dir: { type: 'string', description: '写入目录（绝对路径；相对路径按宿主进程的工作目录解析）。默认 <DSH_HOME>/geogebra-dsh/exports。' },
           format: { type: 'string', enum: ['ggb', 'xml'], description: '导出格式，默认 ggb。' },
         },
         additionalProperties: false,
@@ -1466,20 +1533,31 @@ function registerTools(scope, bridge, attachments, routing) {
       async execute(args) {
         const single = typeof args?.name === 'string' ? args.name.trim() : ''
         if (single !== '' && !Array.isArray(args?.commands)) {
-          const suggestions = suggestCommand(single, 6)
-          const exact = suggestions.length > 0 && suggestions[0].toUpperCase() === single.toUpperCase()
-          if (exact) {
+          // Ask both catalogs. Consulting only the command table answered "not one of
+          // the 549 commands" for `sqrt`, `abs` and `nCr` — names every drawing uses —
+          // and then linked the manual page of a near-miss (`Sort`), which is worse
+          // than saying nothing.
+          const found = lookupName(single)
+          if (found?.kind === 'command') {
             return [
-              `✓ ${suggestions[0]} 是 GeoGebra 的指令。`,
+              `✓ ${found.name} 是 GeoGebra 的指令。`,
               '',
-              `文档：${commandDocUrl(suggestions[0])}`,
+              `文档：${commandDocUrl(found.name)}`,
             ].join('\n')
           }
+          if (found?.kind === 'function') {
+            return [
+              `✓ ${found.name} 是 GeoGebra 的内置函数（不是指令，不会出现在指令表里）。`,
+              '',
+              `文档：${FUNCTION_DOCS_URL}`,
+            ].join('\n')
+          }
+          const suggestions = suggestCommand(single, 6)
           // Point at the name we are suggesting, not at the typo: the typo's own
           // page does not exist, so that URL would be a dead end.
           return [
-            `✗ ${single} 不在 GeoGebra 的 ${COMMAND_COUNT} 个指令里。`,
-            suggestions.length > 0 ? `相近的：${suggestions.join(' / ')}` : '没有相近的指令。',
+            `✗ ${single} 不在 GeoGebra 的 ${COMMAND_COUNT} 个指令里，也不是内置函数。`,
+            suggestions.length > 0 ? `相近的指令：${suggestions.join(' / ')}` : '没有相近的指令。',
             '',
             suggestions.length > 0
               ? `文档（按最接近的 ${suggestions[0]}）：${commandDocUrl(suggestions[0])}`
@@ -1634,8 +1712,16 @@ export function apply(ctx, config = {}) {
   let diagWrites = 0
   function noteDiag(payload) {
     if (diagWrites >= DIAG_LIMIT) return { writes: diagWrites, capped: true }
-    diagWrites += 1
     const file = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'geogebra-dsh', 'diag.log')
+    // The cap is per process; the file outlives restarts and is only appended to, so
+    // it grows by up to DIAG_LIMIT lines per restart forever. One stat per process,
+    // on the first write, is enough to start over once it is no longer readable.
+    if (diagWrites === 0) {
+      try {
+        if (statSync(file).size > 1_000_000) writeFileSync(file, '')
+      } catch { /* no file yet, or not ours to truncate */ }
+    }
+    diagWrites += 1
     try {
       mkdirSync(dirname(file), { recursive: true })
       appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), ...payload })}\n`)
@@ -1721,7 +1807,14 @@ export function apply(ctx, config = {}) {
   })
 
   // The agent-facing tools. Optional for the same reason as the routes above.
-  ctx.inject(['attachments'], (scope) => { attachmentStore = scope.attachments })
+  ctx.inject(['attachments'], (scope) => {
+    attachmentStore = scope.attachments
+    // Without this the store survives the plugin's unload and the next activation
+    // keeps handing screenshots to a service instance that is already gone.
+    return scope.effect(() => () => {
+      if (attachmentStore === scope.attachments) attachmentStore = null
+    })
+  })
   ctx.inject(['tools'], (scope) => registerTools(scope, bridge, () => attachmentStore, routing))
 
   // How to work with those tools. A tool schema says what a tool does; it cannot

@@ -1,12 +1,12 @@
 # geogebra-dsh 设计文档
 
-> 状态基线：v0.1.0（DSH 0.2.2-rc.5，desktop profile）· 2026-12-01
+> 状态基线：v0.2.1（DSH 0.2.2-rc.5，desktop profile）· 2026-12-04
 > 本文档梳理当前设计、参考项目的结论、以及下一阶段的演进设计。
 > 配套任务清单见 [TODO.md](./TODO.md)。
 
 ---
 
-## 1. 当前设计（v0.1.0 现状）
+## 1. 当前设计（v0.2.1 现状）
 
 ### 1.1 总体架构
 
@@ -17,7 +17,7 @@
 │    report/changes/save-state/load-state/clear-state）       │
 │  · /geogebra-dsh-embed      画板 iframe 页（去 GA 标）      │
 │  · /geogebra-dsh-ggb/*      静态资源（prefix 路由，45MB）   │
-│  · 7 个模型工具 + 系统提示词注入（仅对开着 pane 的会话）     │
+│  · 10 个模型工具 + 系统提示词注入（仅对开着 pane 的会话）    │
 │  · 桥：enqueue 命令队列 ←→ 浏览器 poll/report              │
 │  · 持久化：每会话 XML 存档（内存，上限 20 会话/2MB）        │
 └──────────────┬──────────────────────────────────────────────┘
@@ -41,16 +41,19 @@
 └──────────────────────────────────────────────────────────────┘
 ```
 
-### 1.2 工具面（7 个）
+### 1.2 工具面（10 个）
 
 | 工具 | 作用 | 判定方式 |
 | --- | --- | --- |
+| geogebra_open | 在右侧栏打开/聚焦画板 | 等 applet 真正就绪（30s 死线）后回报 |
 | geogebra_do | 执行命令批次 | evalCommand 布尔 + 对象快照 diff + 错误弹窗捕获，✓/✗ 两态 |
 | geogebra_state | 读作图 + 存档诊断 | 空批次快照 + persist 日志 + 路由一致性 |
+| geogebra_verify | 核验画出的图满足条件 | 每条 check 求值：passed / failed / unverified 三态 |
+| geogebra_screenshot | 截当前帧成图 | 像素帧，不证明数学正确 |
 | geogebra_changes | 读用户手动改动 | 宿主镜像（aiDepth 门内不采集） |
 | geogebra_view | 切视角 | 视图 DOM 签名前后对比 |
 | geogebra_export | 导出 .ggb/XML 落盘 | getBase64 多形态尝试 |
-| geogebra_check | 离线指令名校验 | 549 条官方指令表 + 编辑距离建议 |
+| geogebra_check | 离线指令名校验 | 549 条官方指令表 + 内置函数表 + 编辑距离建议 |
 | geogebra_params | 查 App 参数/视角语法 | 离线查表 |
 
 ### 1.3 已经踩过并修掉的坑（保持不再犯）

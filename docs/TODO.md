@@ -59,9 +59,10 @@
 
 - [x] `geogebra_open` / `geogebra_do` / `geogebra_state` / `geogebra_screenshot` 全链路实跑通过：6 条命令输入（以 AB 为直径的圆 + 圆上点 C），构造读回 9 个对象，截图 297×486 目视正确（∠ACB=90°、两腰 =√2）。
 - [x] **`geogebra_verify` 的 `expected` 只认 number/boolean 是缺陷**：模型把数字写成字符串是常态（`"expected": "1.4142"`），而带引号的数字就是那个数字。旧代码判形状不判值，一次诚实的核验变成 `unverified`，读起来像「图画得不对」，可其实一个字都没比过。真机上连发 4 次全部命中这条，就是这么被发现的。现改为 `coerceExpected()`：数字 / 布尔 / 数字字符串 / `"true"` `"false"` 都读成值，真正无值的形状仍拒判，且消息里报出**实际收到的类型和内容**。反证过：换回旧写法，两条新用例立刻红。
-- [ ] **未解决（需真机再确认）**：pane 会在几秒内自己卸掉（diag 里 frames 从 1 条变 0 条，相隔 2~4 秒），随后 `geogebra_screenshot` 报「没有已连接的浏览器端」。反复 `geogebra_open` 后又能连上并截图成功，说明不是死锁；怀疑是 `openTab` 这类开关语义被二次调用，或侧栏切换本就会卸载。要看清得在浏览器端记 `frames-snapshot` 的调用者。
-- [ ] **未解决（同上）**：卸载时会记一条 `保存 未完成 —— 没有 applet`。本次没丢图（17:35:58 已保存 7486 字节并按存档恢复），但「编辑后立刻关 pane」这一路径没验证过，可能丢最后一次改动。
-- [ ] **未完成**：`geogebra_verify` 的新 `coerceExpected` 尚未在运行中的宿主上生效——宿主那一半不热重载，需重启 DSH 或重载插件后才能真机复验字符串期望值。源码副本与 profile 副本都已更新，单测 98/98。
+- [x] 重启 DSH 后**已在新宿主上复验**：四条字符串期望值全部 `passed`（∠ACB=π/2、|CA|=|CB|=√2、C 在圆上）；纯常量表达式仍被拒判；`"abc"` 被拒并报「实际收到 字符串 "abc"」。反套套逻辑门禁没被削弱。
+- [x] **只有 remote 通道会自动回落**，而且现在会说明原因：冷启动那次 `geogebra_open` 返回「原生通道这次没用上，已回落到轮询通道：GeoGebra canvas was not ready before the opening deadline」。这正是本轮修复的效果（以前静默降级）。回落本身可用，画板随后正常。
+- [ ] **pane 自卸：已确认现象，机制未证实。** diag 同一页面、同一 onScreen 会话下，`frames` 由 1 条变 0 条只隔 4 秒（09:52:36 → 09:52:40），随后 `geogebra_screenshot` 报「没有已连接的浏览器端」；再 `geogebra_open` 一次就能连上并截图成功。已排除：`CanvasOpener` 超时只是抛错、不清理画板（`canvas-opener.js` 的 catch 分支仅转译错误）。待证：客户端 remote 挂载失败/中止时的 cleanup 是否拆了 frame，或回落路径二次 `reveal` 把已开的面板 toggle 关掉。**下一步**：在客户端 frame 卸载处加一条带原因的 diag 事件，再复现一次即可定位——需要再重启一次才能取到。
+- [ ] **卸载时 `保存 未完成 —— 没有 applet`**：重启后仍出现（17:52:39），但当时画板本来就没内容，未见丢图；「编辑后立刻关 pane」这条路径仍未验证。
 - [ ] 场景读回增强：`geogebra_state` 补主视口范围、对象可见性；依赖只报可确认的命名输入，解析不出标 unresolved。（design §3.4）
 - [ ] persist 日志轮转：宿主持久化落盘（当前仅内存，重启丢），上限与淘汰策略对齐 constructions。
 - [ ] dock 画板复活评估：若恢复，必须先解决 shell.overlay 槽不传 sessionId 的问题（sid:null），否则继续闲置。
